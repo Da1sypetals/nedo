@@ -4,6 +4,13 @@ import numpy as np
 import torch
 import trimesh
 
+from nedo.abd import (
+    ABDBodySpec,
+    make_regular_dodecahedron,
+    make_stellated_dodecahedron,
+    make_subdivided_box,
+    make_table_with_hole,
+)
 from nedo.scene import Scene
 
 
@@ -219,6 +226,169 @@ def _layered_beam_scene(plan: dict, device) -> Scene:
     )
 
 
+def _make_cloth_grid(side: float, n: int, y: float, angle_deg: float = 0.0):
+    u = np.linspace(-side / 2, side / 2, n)
+    x, z = np.meshgrid(u, u, indexing="ij")
+    pts = np.stack((x, np.full_like(x, y), z), axis=-1).reshape(-1, 3)
+    if angle_deg != 0.0:
+        rad = math.radians(angle_deg)
+        c, s = math.cos(rad), math.sin(rad)
+        rot = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+        pts = pts @ rot.T
+    a = np.arange(n * n).reshape(n, n)[:-1, :-1].ravel()
+    b = a + n
+    tri = np.stack((np.stack((a, b + 1, b), 1), np.stack((a, a + 1, b + 1), 1)), 1).reshape(-1, 3)
+    return pts, tri
+
+
+def _make_abd_shape(spec_cfg: dict):
+    shape = spec_cfg["shape"]
+    subdiv = int(spec_cfg.get("subdivisions", 1))
+    if shape == "dodecahedron":
+        return make_regular_dodecahedron(radius=float(spec_cfg["radius"]), subdivisions=subdiv)
+    if shape == "star":
+        return make_stellated_dodecahedron(
+            outer_radius=float(spec_cfg["radius"]),
+            core_ratio=float(spec_cfg.get("core_ratio", 0.50)),
+            subdivisions=subdiv,
+        )
+    if shape == "box":
+        return make_subdivided_box(spec_cfg["extents"], subdivisions=subdiv)
+    raise ValueError(f"unknown ABD shape: {shape}")
+
+
+def _table_hole_abd_scene(plan: dict, device) -> Scene:
+    """Three stacked cloth sheets over a fixed holed table with a falling ABD polyhedron."""
+    scene = plan["scene"]
+    n = int(scene["cloth_resolution"])
+    sides = scene.get("cloth_sides")
+    if sides is None:
+        sides = [float(scene["cloth_side"])] * int(scene["layers"])
+    angles = scene.get("layer_angles_degrees", [0.0, 14.0, -24.0])
+    start_y = float(scene.get("layer_start_y", 0.008))
+    gap = float(scene.get("layer_gap", 0.008))
+
+    layers = []
+    face_list = []
+    comp_list = []
+    for i in range(int(scene["layers"])):
+        pts, tri = _make_cloth_grid(float(sides[i]), n, start_y + i * gap, float(angles[i]))
+        layers.append(pts)
+        face_list.append(tri + i * n * n)
+        comp_list.append(np.full(n * n, i, dtype=np.int64))
+
+    rest = _to_tensor(np.concatenate(layers, axis=0), device)
+    faces = _to_tensor(np.concatenate(face_list, axis=0), device, torch.long)
+    components = np.concatenate(comp_list, axis=0)
+
+    table_v, table_f = make_table_with_hole(
+        side=float(scene["table_side"]),
+        hole_radius=float(scene["hole_radius"]),
+        thickness=float(scene["table_thickness"]),
+        bevel=float(scene.get("table_bevel", 0.01)),
+        n_theta=int(scene.get("table_n_theta", 48)),
+        n_radial=int(scene.get("table_n_radial", 10)),
+        n_thick=int(scene.get("table_n_thick", 2)),
+        top_y=0.0,
+    )
+    if scene.get("catch_floor_y") is not None:
+        floor_y = float(scene["catch_floor_y"])
+        floor_side = float(scene.get("catch_floor_side", 2.2))
+        floor_thick = float(scene.get("catch_floor_thickness", 0.06))
+        fv, ff = make_subdivided_box((floor_side, floor_thick, floor_side), subdivisions=3)
+        fv[:, 1] += floor_y - floor_thick * 0.5
+        table_f = np.concatenate((table_f, ff + len(table_v)), axis=0)
+        table_v = np.concatenate((table_v, fv), axis=0)
+    table_verts = _to_tensor(table_v, device)
+    table_faces = _to_tensor(table_f, device, torch.long)
+
+    body_cfg = scene["rigid_body"]
+    rb_v, rb_f = _make_abd_shape(body_cfg)
+    spec = ABDBodySpec(
+        vertices=rb_v,
+        faces=rb_f,
+        density=float(body_cfg.get("density", 1000.0)),
+        position=tuple(float(v) for v in body_cfg.get("position", [0.0, 0.36, 0.0])),
+        rotation_degrees=tuple(float(v) for v in body_cfg.get("rotation_degrees", [18.0, 12.0, 22.0])),
+        linear_velocity=tuple(float(v) for v in body_cfg.get("linear_velocity", [0.0, 0.0, 0.0])),
+        angular_velocity=tuple(float(v) for v in body_cfg.get("angular_velocity", [0.0, 0.0, 0.0])),
+        ortho_stiffness=body_cfg.get("ortho_stiffness"),
+    )
+
+    return Scene.procedural(
+        rest=rest,
+        faces=faces,
+        positions=rest.clone(),
+        velocity=torch.zeros_like(rest),
+        components=components,
+        body_faces=table_faces,
+        times=np.array([0.0, float(scene["duration"])]),
+        body_at=lambda _t: table_verts,
+        device=device,
+        abd_specs=[spec],
+    )
+
+
+def _hammock_cascade_abd_scene(plan: dict, device) -> Scene:
+    """Suspended four-corner-pinned cloth hammock catching a cascade of tumbling ABD bodies."""
+    scene = plan["scene"]
+    n = int(scene["cloth_resolution"])
+    side = float(scene["cloth_side"])
+    cloth_y = float(scene["cloth_height"])
+    pts, tri = _make_cloth_grid(side, n, cloth_y, 0.0)
+
+    # Pin small corner patches (corner_patch x corner_patch vertices at each of the 4 corners)
+    patch = int(scene.get("corner_patch", 2))
+    idx_grid = np.arange(n * n).reshape(n, n)
+    pin_np = np.zeros(n * n, dtype=bool)
+    for rows in (slice(0, patch), slice(n - patch, n)):
+        for cols in (slice(0, patch), slice(n - patch, n)):
+            pin_np[idx_grid[rows, cols]] = True
+
+    rest = _to_tensor(pts, device)
+    faces = _to_tensor(tri, device, torch.long)
+    pin_mask = _to_tensor(pin_np, device, torch.bool)
+    pin_targets = rest[pin_mask].clone()
+
+    ground_side = float(scene.get("ground_side", 2.4))
+    ground_thick = float(scene.get("ground_thickness", 0.08))
+    gv, gf = make_subdivided_box((ground_side, ground_thick, ground_side), subdivisions=3)
+    gv[:, 1] -= ground_thick * 0.5
+    ground_verts = _to_tensor(gv, device)
+    ground_faces = _to_tensor(gf, device, torch.long)
+
+    abd_specs = []
+    for body_cfg in scene["rigid_bodies"]:
+        rb_v, rb_f = _make_abd_shape(body_cfg)
+        abd_specs.append(
+            ABDBodySpec(
+                vertices=rb_v,
+                faces=rb_f,
+                density=float(body_cfg.get("density", 800.0)),
+                position=tuple(float(v) for v in body_cfg["position"]),
+                rotation_degrees=tuple(float(v) for v in body_cfg.get("rotation_degrees", [0.0, 0.0, 0.0])),
+                linear_velocity=tuple(float(v) for v in body_cfg.get("linear_velocity", [0.0, 0.0, 0.0])),
+                angular_velocity=tuple(float(v) for v in body_cfg.get("angular_velocity", [0.0, 0.0, 0.0])),
+                ortho_stiffness=body_cfg.get("ortho_stiffness"),
+            )
+        )
+
+    return Scene.procedural(
+        rest=rest,
+        faces=faces,
+        positions=rest.clone(),
+        velocity=torch.zeros_like(rest),
+        components=np.zeros(n * n, dtype=np.int64),
+        body_faces=ground_faces,
+        times=np.array([0.0, float(scene["duration"])]),
+        body_at=lambda _t: ground_verts,
+        pin_mask=pin_mask,
+        pins_at=lambda _t: pin_targets,
+        device=device,
+        abd_specs=abd_specs,
+    )
+
+
 def generated_scene(plan: dict, directory, dt: float, device) -> Scene:
     kind = plan["scene"]["type"]
     if kind == "cloth_sphere":
@@ -231,4 +401,8 @@ def generated_scene(plan: dict, directory, dt: float, device) -> Scene:
         return _teapot_scene(plan, directory, device)
     if kind == "layered_beam":
         return _layered_beam_scene(plan, device)
+    if kind == "table_hole_abd":
+        return _table_hole_abd_scene(plan, device)
+    if kind == "hammock_cascade_abd":
+        return _hammock_cascade_abd_scene(plan, device)
     raise ValueError(f"unknown scene type: {kind}")

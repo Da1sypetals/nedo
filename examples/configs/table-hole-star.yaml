@@ -1,0 +1,69 @@
+base_config: ../../config.yaml
+material:
+  density: 0.25
+  tri_ke: 15.0
+  tri_ka: 25.0
+  edge_ke: 0.0012
+  friction: 0.28
+  cloth_friction: 0.42
+physics:
+  dt: 0.0033333333333333335
+  gravity: 9.81
+  body_contact_radius: 0.003
+  body_contact_stiffness: 3000.0
+  cloth_contact_radius: 0.0025
+  cloth_contact_stiffness: 2000.0
+abd:
+  ortho_stiffness: 10000000.0
+  damping_rate: 0.10
+  abd_contact_radius: 0.0035
+  abd_contact_stiffness: 50000.0
+  abd_friction: 0.45
+  abd_cloth_contact_radius: 0.0035
+  abd_cloth_contact_stiffness: 6000.0
+  abd_cloth_friction: 0.35
+solver:
+  iterations: 20
+  cuda_graph: true
+  dat: true
+  query_radius: 0.015
+  filter_rings: 1
+  reuse_contacts: true
+  initialization: adaptive
+save_stride: 5
+check_stride: 60
+scene:
+  type: table_hole_abd
+  table_side: 1.25
+  hole_radius: 0.24
+  table_thickness: 0.06
+  table_bevel: 0.012
+  table_n_theta: 48
+  table_n_radial: 10
+  table_n_thick: 2
+  catch_floor_y: -0.56
+  catch_floor_side: 2.2
+  catch_floor_thickness: 0.06
+  layers: 3
+  cloth_resolution: 41
+  cloth_sides: [0.64, 0.68, 0.72]
+  layer_angles_degrees: [0.0, 14.0, -24.0]
+  layer_start_y: 0.008
+  layer_gap: 0.008
+  rigid_body:
+    shape: star
+    radius: 0.165
+    core_ratio: 0.48
+    subdivisions: 1
+    density: 920.0
+    position: [0.0, 0.38, 0.0]
+    rotation_degrees: [16.0, 22.0, 14.0]
+    angular_velocity: [0.6, 1.0, -0.5]
+  duration: 1.4
+render:
+  center: [0.0, -0.14, 0.0]
+  parallel_scale: 0.80
+  direction: [1.6, 0.92, 2.35]
+  body_colors: ["#d93b3b", "#dde2e8"]
+  colors: ["#f2c94c", "#3fb96d", "#3fa9f5", "#1c3f94"]
+  flat_components: [3]

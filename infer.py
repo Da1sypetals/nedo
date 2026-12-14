@@ -10,6 +10,7 @@ import torch
 import yaml
 
 from examples.scenes import generated_scene
+from nedo.abd import ABDConfig, ABDSolver, build_abd_model
 from nedo.collision.joint import JointBodyConfig
 from nedo.collision.topology import morton_mesh_permutation
 from nedo.config import TetMaterial, inference_weights, load_checkpoint, load_config, resolve_device
@@ -164,7 +165,140 @@ class RolloutRecorder:
         (out / "result.json").write_text(json.dumps(result, indent=2))
 
 
-def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
+def _run_abd_rollout(path: Path, checkpoint_path: Path, output_dir: Path, plan: dict, config, scene: Scene,
+                     network: LearnedOptimizer, device: torch.device, overwrite: bool = False):
+    has_cloth = len(scene.rest) > 0
+    orig_cloth_faces = scene.faces
+    orig_cloth_components = scene.components
+    perm, inv_perm = (reorder_scene(scene) if has_cloth else (None, None))
+
+    cloth_model = None
+    if has_cloth:
+        cloth_model = ModelBuilder(
+            scene.rest,
+            scene.faces,
+            pinned=scene.pin_mask,
+            stitches=(scene.stitch_indices, scene.stitch_ratios),
+        ).build(config.material, config.physics, filter_rings=config.solver.filter_rings)
+
+    abd_cfg = ABDConfig(**(plan.get("abd") or {}))
+    abd_model = build_abd_model(scene.abd_specs, abd_cfg, device=device)
+    previous_body = scene.body_at(0)
+    solver = ABDSolver(
+        abd_model,
+        network,
+        cloth_model=cloth_model,
+        static_vertices=previous_body,
+        static_faces=scene.body_faces,
+        physics_config=config.physics,
+        solver_config=config.solver,
+    )
+
+    n_cloth = len(scene.rest)
+    n_abd = abd_model.num_surface_verts
+    if has_cloth:
+        cloth_comp_offset = int(orig_cloth_components.max()) + 1
+        combined_faces = torch.cat((orig_cloth_faces, abd_model.surface_faces + n_cloth), dim=0)
+        combined_components = np.concatenate((
+            orig_cloth_components,
+            abd_model.surface_components + cloth_comp_offset,
+        ))
+    else:
+        combined_faces = abd_model.surface_faces
+        combined_components = abd_model.surface_components
+
+    out = output_dir.resolve()
+    if overwrite and out.exists():
+        import shutil
+        shutil.rmtree(out)
+    out.mkdir(parents=True, exist_ok=False)
+    (out / "plan.yaml").write_text(path.read_text())
+
+    started = time.monotonic()
+    state = solver.initial_state(
+        scene.positions if has_cloth else None,
+        scene.velocity if has_cloth else None,
+    )
+    dt = config.physics.dt
+    save_stride = plan["save_stride"]
+    check_stride = plan["check_stride"]
+    steps = plan.get("steps", int(np.floor(float(scene.times[-1] - scene.times[0]) / dt + 1e-7)))
+    max_frames = 1 + (steps + save_stride - 1) // save_stride
+    recorder = RolloutRecorder(
+        max_frames, (n_cloth + n_abd, 3), previous_body.shape,
+    )
+
+    def _dynamic_surface() -> torch.Tensor:
+        if has_cloth:
+            cloth_pts = state.cloth.positions[inv_perm] if inv_perm is not None else state.cloth.positions
+            abd_pts = state.surface[n_cloth:n_cloth + n_abd]
+            return torch.cat((cloth_pts, abd_pts), dim=0)
+        return state.surface[:n_abd]
+
+    recorder.record(state.frame, _dynamic_surface(), previous_body)
+
+    failure = None
+    try:
+        for step in range(1, steps + 1):
+            t = step * dt
+            body = scene.body_at(t)
+            pins = scene.pins_at(t).to(device) if solver.has_pins else None
+            measure_step = step % check_stride == 0 or step == steps
+            with torch.no_grad():
+                terms, abd_metrics = solver.step(
+                    state,
+                    pin_targets=pins,
+                    static_next=body,
+                    compute_energy=measure_step,
+                )
+            if step % save_stride == 0 or step == steps:
+                recorder.record(state.frame, _dynamic_surface(), body)
+            if measure_step:
+                elapsed = time.monotonic() - started
+                row = {
+                    "step": state.frame,
+                    "time": state.frame * dt,
+                    "seconds": round(elapsed, 3),
+                    "eff_fps": round((state.frame * dt * 60.0) / max(elapsed, 1e-6), 2),
+                }
+                if cloth_model is not None:
+                    ratio = cloth_model.edge_ratios(state.cloth.positions)
+                    row["edge_p99"] = float(torch.quantile(ratio, 0.99))
+                    row["edge_max"] = float(ratio.max())
+                    row["bad_edge_fraction"] = float((ratio > 4).float().mean())
+                row.update(abd_metrics)
+                row["energy"] = terms
+                line = json.dumps(row)
+                with (out / "metrics.jsonl").open("a") as handle:
+                    handle.write(line + "\n")
+                print(line, flush=True)
+    except (Exception, KeyboardInterrupt) as error:
+        failure = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        if recorder.saved_steps[-1] != state.frame:
+            recorder.record(state.frame, _dynamic_surface(), scene.body_at(state.frame * dt))
+        result = {
+            "case": path.stem,
+            "weights": str(checkpoint_path),
+            "steps": state.frame,
+            "total_steps": steps,
+            "status": "failed" if failure else "complete",
+            "failure": failure,
+            "seconds": round(time.monotonic() - started, 3),
+        }
+        recorder.save(
+            out,
+            faces=combined_faces,
+            body_faces=scene.body_faces,
+            components=combined_components,
+            dt=dt,
+            save_stride=save_stride,
+            result=result,
+        )
+
+
+def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path, *, overwrite: bool = False):
     path = config_path.resolve()
     checkpoint_path = checkpoint_path.resolve()
     device = resolve_device()
@@ -173,6 +307,9 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
     weights = inference_weights(load_checkpoint(checkpoint_path))
     network = LearnedOptimizer(**weights["config"]["network"]).to(device).eval()
     network.load_state_dict(weights["network"])
+
+    if scene.abd_specs is not None:
+        return _run_abd_rollout(path, checkpoint_path, output_dir, plan, config, scene, network, device, overwrite=overwrite)
 
     orig_faces = scene.faces
     orig_components = scene.components
@@ -232,6 +369,9 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
         )
 
     out = output_dir.resolve()
+    if overwrite and out.exists():
+        import shutil
+        shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=False)
     (out / "plan.yaml").write_text(path.read_text())
 
@@ -315,8 +455,9 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--weights", type=Path, required=True, help="Model weights checkpoint")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--overwrite", action="store_true", help="Overwrite existing output directory")
     args = parser.parse_args()
-    run_rollout(args.config, args.weights, args.output)
+    run_rollout(args.config, args.weights, args.output, overwrite=args.overwrite)
 
 
 if __name__ == "__main__":

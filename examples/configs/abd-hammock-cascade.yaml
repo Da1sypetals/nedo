@@ -1,0 +1,95 @@
+base_config: ../../config.yaml
+material:
+  density: 0.35
+  tri_ke: 85.0
+  tri_ka: 140.0
+  edge_ke: 0.003
+  friction: 0.50
+  cloth_friction: 0.50
+physics:
+  dt: 0.0033333333333333335
+  gravity: 9.81
+  body_contact_radius: 0.003
+  body_contact_stiffness: 2000.0
+  cloth_contact_radius: 0.0025
+  cloth_contact_stiffness: 1500.0
+abd:
+  ortho_stiffness: 10000000.0
+  damping_rate: 0.10
+  abd_contact_radius: 0.0035
+  abd_contact_stiffness: 50000.0
+  abd_friction: 0.42
+  abd_cloth_contact_radius: 0.0035
+  abd_cloth_contact_stiffness: 5000.0
+  abd_cloth_friction: 0.42
+solver:
+  iterations: 20
+  cuda_graph: true
+  dat: true
+  query_radius: 0.015
+  filter_rings: 1
+  reuse_contacts: true
+  initialization: adaptive
+save_stride: 5
+check_stride: 60
+scene:
+  type: hammock_cascade_abd
+  cloth_side: 1.25
+  cloth_resolution: 45
+  cloth_height: 0.68
+  corner_patch: 4
+  ground_side: 2.4
+  ground_thickness: 0.08
+  rigid_bodies:
+    - shape: dodecahedron
+      radius: 0.12
+      subdivisions: 1
+      density: 220.0
+      position: [0.02, 0.84, -0.02]
+      rotation_degrees: [15.0, 20.0, 10.0]
+      angular_velocity: [0.6, 1.2, -0.5]
+    - shape: star
+      radius: 0.14
+      core_ratio: 0.48
+      subdivisions: 1
+      density: 500.0
+      position: [-0.15, 0.96, 0.11]
+      rotation_degrees: [25.0, -15.0, 35.0]
+      angular_velocity: [1.8, 0.8, -1.5]
+    - shape: box
+      extents: [0.17, 0.13, 0.13]
+      subdivisions: 2
+      density: 230.0
+      position: [0.15, 1.07, 0.09]
+      rotation_degrees: [-20.0, 35.0, 18.0]
+      angular_velocity: [-1.0, 1.5, 0.8]
+    - shape: dodecahedron
+      radius: 0.11
+      subdivisions: 1
+      density: 230.0
+      position: [-0.10, 1.18, -0.14]
+      rotation_degrees: [35.0, 10.0, -25.0]
+      angular_velocity: [0.9, -1.3, 1.1]
+    - shape: star
+      radius: 0.135
+      core_ratio: 0.48
+      subdivisions: 1
+      density: 500.0
+      position: [0.12, 1.29, -0.10]
+      rotation_degrees: [-12.0, 42.0, 28.0]
+      angular_velocity: [-1.4, 2.0, 0.7]
+    - shape: box
+      extents: [0.15, 0.15, 0.12]
+      subdivisions: 2
+      density: 230.0
+      position: [-0.02, 1.40, 0.04]
+      rotation_degrees: [28.0, -28.0, 15.0]
+      angular_velocity: [1.2, -0.9, -1.4]
+  duration: 2.2
+render:
+  center: [0.0, 0.62, 0.0]
+  parallel_scale: 0.86
+  direction: [1.55, 1.75, 2.05]
+  body_color: "#d4dae0"
+  colors: ["#f0a83a", "#1c3f94", "#d64550", "#2f9e66", "#7b4ea3", "#e08e26", "#2b8cbe"]
+  flat_components: [1, 2, 3, 4, 5, 6]
