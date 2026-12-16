@@ -1,0 +1,669 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{newtxtext,newtxmath}
+\usepackage{microtype}
+\usepackage{amsmath,amsfonts}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,calc,decorations.pathreplacing,patterns,positioning}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{subcaption}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{nedoblue}{HTML}{1F4E79}
+\definecolor{nedoteal}{HTML}{2A9D8F}
+\definecolor{nedoorange}{HTML}{D97706}
+\definecolor{nedored}{HTML}{C44536}
+\definecolor{nedopurple}{HTML}{6B4FA3}
+\definecolor{nedogray}{HTML}{5B6570}
+\definecolor{nedolight}{HTML}{E8EEF5}
+\definecolor{nedomint}{HTML}{E6F3F1}
+\definecolor{nedosand}{HTML}{FBF0DA}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\bx}{\mathbf{x}}
+\newcommand{\by}{\mathbf{y}}
+\newcommand{\bY}{\mathbf{Y}}
+\newcommand{\bA}{\mathbf{A}}
+\newcommand{\bM}{\mathbf{M}}
+\newcommand{\bR}{\mathbf{R}}
+\newcommand{\bB}{\mathbf{B}}
+\newcommand{\bW}{\mathbf{W}}
+\newcommand{\bP}{\mathbf{P}}
+\newcommand{\bSigma}{\mathbf{\Sigma}}
+\newcommand{\bLambda}{\mathbf{\Lambda}}
+\newcommand{\bs}{\mathbf{s}}
+\newcommand{\bd}{\mathbf{d}}
+\newcommand{\bxi}{\boldsymbol{\xi}}
+\newcommand{\bV}{\mathbf{V}}
+\newcommand{\bg}{\mathbf{g}}
+\newcommand{\bp}{\mathbf{p}}
+\newcommand{\bq}{\mathbf{q}}
+\newcommand{\bX}{\mathbf{X}}
+\newcommand{\argmin}{\operatorname*{arg\,min}}
+
+\title{\bfseries Training-Free Neural Deformable Optimizer\\ for Affine Body Dynamics}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-1.2em}
+
+\begin{abstract}
+Neural Deformable Optimizer (NeDO) is a learned iterative solver for implicit-Euler cloth simulation. It reads only the current gradient of the incremental potential and a short history of previous gradients and displacements, and predicts a vertex update that is interleaved with collision-aware truncation. Because the network reads only gradients, the pretrained weights apply to new energies and tetrahedral meshes without retraining. This article extends NeDO to Affine Body Dynamics (ABD), where each body has twelve degrees of freedom: a translation and a linear deformation map. We represent each affine body with four equal-mass three-dimensional proxy nodes that form an inertia-aligned tetrahedron. This proxy diagonalizes the kinetic energy exactly, reconstructs surface vertices with barycentric weights, and projects contact gradients from the surface to the four nodes. An affine-preserving truncation applies one common fraction per body, so every iterate keeps an affine state and stays penetration-free. The pretrained NeDO network is shared by cloth, affine bodies, and their contact without changing the network architecture.
+\end{abstract}
+
+\section{Affine Body Dynamics in Coordinate Space}
+
+\subsection{Incremental potential and mass metric}
+Affine Body Dynamics (ABD) \cite{lan2022abd} represents each stiff body by a translation $\bp_b \in \R^3$ and a linear map $\bA_b \in \R^{3\times 3}$, stored as twelve generalized coordinates $\bq_b = (\bp_b^\top, a_1^\top, a_2^\top, a_3^\top)^\top$ with $\bA_b = [a_1, a_2, a_3]^\top$. Let $\Omega_b$ be the rest domain of body $b$ with density $\rho_b$, total mass $m_b$, and volume $V_b$. Rest points $\bar{\bx}$ are measured from the center of mass. Every material point maps affinely:
+\begin{equation}
+\bx(\bar{\bx}) = \bA_b \bar{\bx} + \bp_b.
+\label{eq:affine-map}
+\end{equation}
+Its velocity is $\dot{\bx} = \dot{\bA}_b \bar{\bx} + \dot{\bp}_b = J(\bar{\bx})\dot{\bq}_b$, where $J(\bar{\bx})$ is the constant Jacobian. The kinetic energy of the body is
+\begin{equation}
+\frac12\int_{\Omega_b} \rho_b (\dot{\bA}_b \bar{\bx} + \dot{\bp}_b)^\top(\dot{\bA}_b \bar{\bx} + \dot{\bp}_b)\,dV
+= \frac12 \dot{\bq}_b^\top \bM_b \dot{\bq}_b,
+\qquad
+\bM_b = \int_{\Omega_b}\rho_b J(\bar{\bx})^\top J(\bar{\bx})\,dV.
+\label{eq:mass-matrix}
+\end{equation}
+Write the inertia covariance about the center of mass as
+\begin{equation}
+\bSigma_b = \frac{1}{m_b}\int_{\Omega_b}\rho_b\,\bar{\bx}\bar{\bx}^\top\,dV = \bR_b \bLambda_b \bR_b^\top,
+\qquad
+\bLambda_b = \operatorname{diag}(\sigma_{b,1}^2,\sigma_{b,2}^2,\sigma_{b,3}^2).
+\label{eq:covariance}
+\end{equation}
+Then the mass matrix is block diagonal:
+\begin{equation}
+\bM_b = \begin{pmatrix} m_b I_3 & 0 \\ 0 & m_b\,\bSigma_b \otimes I_3 \end{pmatrix}.
+\label{eq:block-mass}
+\end{equation}
+The translation block has scale $m_b$, and the deformation block has scale $m_b\bSigma_b$. Even in the principal frame, the three columns of $\bA$ have different scales $m_b\sigma_{b,i}^2$. In a general frame, the columns also couple through the off-diagonal entries of $\bSigma_b$.
+
+With time step $h$ and inertial target $\tilde{\bq}_b$, the implicit-Euler incremental potential of the coupled system is
+\begin{equation}
+G(\bq) = \sum_{b}\left[\frac{1}{2h^2}\|\bq_b-\tilde{\bq}_b\|_{\bM_b}^2 + \kappa_b V_b\,\|\bA_b\bA_b^\top - I_3\|_F^2\right] + E_c(\bx(\bq)) + E_f(\bx(\bq), \bx^t),
+\label{eq:abd-ip}
+\end{equation}
+where $\kappa_b>0$ is the orthogonality stiffness, $E_c$ is the barrier contact energy, and $E_f$ is the smoothed Coulomb friction potential over the time step \cite{lan2022abd,li2020ipc}. The incremental step minimizes Eq.~\eqref{eq:abd-ip} over all affine bodies.
+
+\subsection{Why the raw coordinates do not match NeDO's interface}
+NeDO \cite{zhou2026nedo} takes a mesh of three-dimensional points as input. It normalizes gradients with one RMS value per object, carries one shared step scale, and learns an update rule with an isotropic nodal mass metric. The affine coordinates $\bq_b$ do not satisfy these conditions. They mix length entries and dimensionless entries, and their mass matrix in Eq.~\eqref{eq:block-mass} is anisotropic. If $\bq_b$ is split into four three-dimensional nodes $(\bp_b,a_1,a_2,a_3)$, translation and deformation gradients differ by the body's length scale, while one RMS value and one step scale act on all twelve entries. The mass matrix also couples the three deformation vectors away from the principal frame. Figure~\ref{fig:mass-scales} quantifies this mismatch for a chain link: the effective mass scales span more than one order of magnitude across the four vectors. We therefore do not pass $\bq_b$ directly to NeDO.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\footnotesize]
+  % axes and grid
+  \draw[->,thick,nedogray] (1.2,1.0) -- (15.2,1.0);
+  \draw[->,thick,nedogray] (1.2,1.0) -- (1.2,5.65);
+  \foreach \yy/\lab in {1.0/{10^{-3}}, 2.3333/{10^{-2}}, 3.6667/{10^{-1}}, 5.0/{1}} {
+    \draw[nedogray!30] (1.2,\yy) -- (15.1,\yy);
+    \draw[nedogray] (1.15,\yy) -- (1.25,\yy);
+    \node[left,nedogray] at (1.15,\yy) {$\lab$};
+  }
+  \node[rotate=90,nedogray] at (0.0,3.0) {effective mass scale $\sqrt{M_{jj}}$};
+  % q groups: p, a1, a2, a3 ; slot spacing 1.5
+  \foreach \x/\base in {2.35/4.0, 3.85/1.8583, 5.35/2.0637, 6.85/2.5249} {
+    \draw[fill=nedoblue] (\x-0.19,1.0) rectangle ++(0.13,\base);
+    \draw[fill=nedoorange] (\x-0.065,1.0) rectangle ++(0.13,\base);
+    \draw[fill=nedoteal] (\x+0.06,1.0) rectangle ++(0.13,\base);
+  }
+  % y groups: all 0.5 -> 3.599
+  \foreach \x in {9.25,10.75,12.25,13.75} {
+    \draw[fill=nedoblue] (\x-0.19,1.0) rectangle ++(0.13,3.599);
+    \draw[fill=nedoorange] (\x-0.065,1.0) rectangle ++(0.13,3.599);
+    \draw[fill=nedoteal] (\x+0.06,1.0) rectangle ++(0.13,3.599);
+  }
+  % labels above groups
+  \node[above] at (2.35,5.0) {$1.00$};
+  \node[above] at (3.85,2.8583) {$0.025$};
+  \node[above] at (5.35,3.0637) {$0.035$};
+  \node[above] at (6.85,3.5249) {$0.078$};
+  \foreach \x in {9.25,10.75,12.25,13.75} \node[above] at (\x,4.599) {$0.50$};
+  % x labels
+  \foreach \x/\lab in {2.35/{$p$},3.85/{$a_1$},5.35/{$a_2$},6.85/{$a_3$},9.25/{$y_0$},10.75/{$y_1$},12.25/{$y_2$},13.75/{$y_3$}}
+    \node[below] at (\x,0.95) {\lab};
+  % separator
+  \draw[dashed,nedogray!70] (8.05,0.55) -- (8.05,5.35);
+  % braces and group labels
+  \draw[decorate,decoration={brace,amplitude=4pt},thick,nedogray] (1.55,0.35) -- (7.65,0.35);
+  \node[below] at (4.6,0.1) {12 coordinates of $\bq$: anisotropic metric};
+  \draw[decorate,decoration={brace,amplitude=4pt},thick,nedogray] (8.45,0.35) -- (15.2,0.35);
+  \node[below] at (11.82,0.1) {12 coordinates of $\by$: $M_y=\frac{m}{4}I_{12}$};
+  % legend
+  \node[anchor=west] at (9.8,5.75) {\tikz\fill[nedoblue] (0,0) rectangle (0.18,0.18); $x$};
+  \node[anchor=west] at (10.8,5.75) {\tikz\fill[nedoorange] (0,0) rectangle (0.18,0.18); $y$};
+  \node[anchor=west] at (11.8,5.75) {\tikz\fill[nedoteal] (0,0) rectangle (0.18,0.18); $z$};
+\end{tikzpicture}
+\caption{Effective mass scales of the twelve coordinates for an elongated chain link ($r=0.04$\,m, wire radius $0.0035$\,m, $m=1$, length unit meters). Left: the raw affine coordinates $\bq=(\bp,a_1,a_2,a_3)$ have scales $\sqrt{m}$ for translation and $\sqrt{m}\sigma_i$ for the three columns of $\bA$, with the covariance eigenvalues from Eq.~\eqref{eq:covariance}; the smallest eigenvalue is regularized with the floor described in Sec.~\ref{sec:floor}. Right: after the inertia-aligned proxy transformation, all twelve coordinate entries have the same scale $\sqrt{m/4}$. The bar heights are the diagonal entries $\sqrt{M_{jj}}$ of the generalized mass matrix.}
+\label{fig:mass-scales}
+\end{figure}
+
+\section{Inertia-Aligned Four-Node Proxy}
+
+\subsection{Rest proxy and affine bijection}
+The mass matrix in Eq.~\eqref{eq:block-mass} is anisotropic because the body geometry is anisotropic. We absorb this anisotropy into four control points. Let $\hat{\by}_k \in \R^3$, $k=0,1,2,3$, be the vertices of the standard regular tetrahedron
+\begin{equation}
+\hat{\by}_0 = (1,1,1)^\top,\quad
+\hat{\by}_1 = (1,-1,-1)^\top,\quad
+\hat{\by}_2 = (-1,1,-1)^\top,\quad
+\hat{\by}_3 = (-1,-1,1)^\top,
+\label{eq:standard-tet}
+\end{equation}
+which satisfy $\sum_k \hat{\by}_k=\mathbf{0}$ and $\frac14\sum_k \hat{\by}_k\hat{\by}_k^\top = I_3$. For each body, we compute the center of mass, volume, and covariance matrix $\bSigma_b$ exactly by tetrahedral decomposition of the closed triangle mesh \cite{lan2022abd}. Let $\bSigma_b=\bR_b\bLambda_b\bR_b^\top$ with $\bLambda_b=\operatorname{diag}(\sigma_1^2,\sigma_2^2,\sigma_3^2)$. We define the four rest-space proxy nodes as
+\begin{equation}
+\bar{\by}_k = \bR_b \bLambda_b^{1/2}\hat{\by}_k,
+\qquad k=0,1,2,3,
+\label{eq:rest-proxy}
+\end{equation}
+and the current proxy nodes are $\by_k = \bA_b\bar{\by}_k + \bp_b$. We stack them as $\bY = [\by_0,\by_1,\by_2,\by_3]^\top \in \R^{4\times 3}$ and $\bar{\bY}=[\bar{\by}_0,\bar{\by}_1,\bar{\by}_2,\bar{\by}_3]^\top$.
+
+The map between $\bY$ and $(\bA_b,\bp_b)$ is linear and invertible. Define the constant $4\times 3$ matrix
+\begin{equation}
+\bB_b = \frac14 \hat{\bY}\,\bLambda_b^{-1/2}\bR_b^\top,
+\label{eq:B-matrix}
+\end{equation}
+where $\hat{\bY}$ stacks $\hat{\by}_k$ as rows. Since $\bar{\bY}^\top \bB_b = I_3$, $\sum_k \bar{\by}_k=\mathbf{0}$, and $\hat{\bY}^\top \hat{\bY}=4I_3$, the inverse relations are
+\begin{equation}
+\bA_b = \bY^\top \bB_b,
+\qquad
+\bp_b = \frac14\sum_{k=0}^3 \by_k,
+\qquad
+\bx(\bar{\bx}) = \sum_{k=0}^3 w_k(\bar{\bx})\,\by_k,
+\qquad
+w(\bar{\bx}) = \bB_b^\top \bar{\bx} + \frac14\mathbf{1}_4.
+\label{eq:affine-bijection}
+\end{equation}
+The weights $w_k(\bar{\bx})$ are constant barycentric coordinates in the proxy tetrahedron. They sum to one and reproduce any affine motion exactly. Every surface vertex $\bx_i$ is therefore a fixed linear combination of the four proxy nodes with weights $w_{i,k}$. Figure~\ref{fig:proxy} shows the construction and the surface reconstruction.
+
+\subsection{Exact diagonalization of the kinetic energy}
+The four proxy nodes have equal nodal mass $m_b/4$. Their kinetic energy is
+\begin{align}
+\frac12\sum_{k=0}^3 \frac{m_b}{4}\|\dot{\by}_k\|^2
+&= \frac12\frac{m_b}{4}\sum_{k=0}^3 \|\dot{\bA}_b\bar{\by}_k + \dot{\bp}_b\|^2 \nonumber\\
+&= \frac12 m_b \|\dot{\bp}_b\|^2 + \frac12\operatorname{tr}\!\left(\dot{\bA}_b \left[\frac{m_b}{4}\sum_{k=0}^3 \bar{\by}_k\bar{\by}_k^\top\right]\dot{\bA}_b^\top\right)
++ \frac{m_b}{2}\dot{\bp}_b^\top \dot{\bA}_b\left(\frac14\sum_{k=0}^3 \bar{\by}_k\right). \label{eq:ke-expand}
+\end{align}
+The cross term vanishes because $\sum_k\bar{\by}_k=\mathbf{0}$. For the quadratic term, Eq.~\eqref{eq:rest-proxy} and the isotropy of the standard tetrahedron give
+\begin{equation}
+\frac{m_b}{4}\sum_{k=0}^3 \bar{\by}_k\bar{\by}_k^\top
+= m_b\,\bR_b\bLambda_b^{1/2}\left(\frac14\hat{\bY}^\top\hat{\bY}\right)\bLambda_b^{1/2}\bR_b^\top
+= m_b\bSigma_b.
+\label{eq:quadratic-moment}
+\end{equation}
+Hence Eq.~\eqref{eq:ke-expand} equals the affine kinetic energy in Eq.~\eqref{eq:mass-matrix}. In the stacked twelve-dimensional proxy coordinates $\by=(\by_0^\top,\by_1^\top,\by_2^\top,\by_3^\top)^\top$, the generalized mass matrix is
+\begin{equation}
+\bM_y = \frac{m_b}{4}I_{12}.
+\label{eq:proxy-mass}
+\end{equation}
+All four nodes share one unit, one nodal mass, and an isotropic metric. A NeDO graph on these nodes has complete connectivity $K_4$ and treats each affine body as a four-vertex tetrahedron, a mesh type to which the pretrained network transfers zero-shot \cite{zhou2026nedo}.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\footnotesize]
+  % Panel (a): rest space
+  \begin{scope}
+    \coordinate (C) at (3.15,3.55);
+    % body
+    \filldraw[fill=nedolight,draw=nedogray!70,thick,rotate around={18:(C)}]
+      (C) ellipse (2.35 and 1.18);
+    \begin{scope}
+      \clip[rotate around={18:(C)}] (C) ellipse (2.35 and 1.18);
+      \draw[nedogray!22,thin,rotate around={18:(C)}] (C) ++(-2.2,0.32) -- ++(4.4,-0.55);
+      \draw[nedogray!22,thin,rotate around={18:(C)}] (C) ++(-1.55,-0.85) -- ++(1.65,1.85);
+    \end{scope}
+    % covariance ellipsoid
+    \draw[dashed,nedoblue,thick,rotate around={18:(C)}] (C) ellipse (1.98 and 0.82);
+    % principal axes
+    \draw[->,thick,nedoblue] (C) -- ++(18:2.12) node[above right,black] {$r_1$};
+    \draw[->,thick,nedoblue] (C) -- ++(108:0.95) node[above left,black] {$r_2$};
+    \fill[nedoblue] (C) circle (1.4pt);
+    \node[below left,fill=white,fill opacity=0.8,text opacity=1,inner sep=1pt] at (C) {COM};
+    % rest proxy tetrahedron (projection)
+    \coordinate (A0) at ($(C)+(1.0,0.36)$);
+    \coordinate (A1) at ($(C)+(0.44,-0.36)$);
+    \coordinate (A2) at ($(C)+(-1.0,0.68)$);
+    \coordinate (A3) at ($(C)+(-0.44,-0.68)$);
+    \draw[thick,nedoteal] (A0)--(A1)--(A2)--(A0)--(A3)--(A1);
+    \draw[thick,nedoteal,dashed] (A2)--(A3);
+    \foreach \p/\pos/\lab in {A0/right/{$\bar y_0$},A1/below right/{$\bar y_1$},A2/left/{$\bar y_2$},A3/below left/{$\bar y_3$}} {
+      \fill[nedoteal] (\p) circle (1.8pt);
+      \node[\pos,fill=white,fill opacity=0.75,text opacity=1,inner sep=1pt] at (\p) {\lab};
+    }
+    \node[align=center,text width=7.2cm] at (3.15,-0.05)
+      {(a) Rest space: covariance ellipsoid and rest proxy $\bar{\by}_k=\bR\bLambda^{1/2}\hat{\by}_k$ in the principal frame $\bR$.};
+  \end{scope}
+  % Panel (b): world space
+  \begin{scope}[shift={(8.9,0)}]
+    \coordinate (O) at (2.7,3.45);
+    % deformed body silhouette
+    \filldraw[fill=nedomint,draw=nedoteal!75,thick]
+      plot[smooth cycle,tension=0.72] coordinates
+      {(0.0,3.9) (0.9,4.8) (2.7,4.9) (4.55,4.05) (4.25,2.85) (3.1,2.05) (1.0,2.1) (0.15,2.85)};
+    % transformed proxy tetrahedron
+    \coordinate (B0) at (4.05,4.12);
+    \coordinate (B1) at (2.90,3.15);
+    \coordinate (B2) at (1.61,3.72);
+    \coordinate (B3) at (1.56,2.49);
+    \draw[thick,nedoteal!80!black] (B0)--(B1)--(B2)--(B0)--(B3)--(B1);
+    \draw[thick,nedoteal!80!black,dashed] (B2)--(B3);
+    \foreach \p/\pos/\lab in {B0/above right/{$y_0$},B1/below right/{$y_1$},B2/above left/{$y_2$},B3/below left/{$y_3$}} {
+      \fill[nedoteal!80!black] (\p) circle (1.8pt);
+      \node[\pos,fill=white,fill opacity=0.78,text opacity=1,inner sep=1pt] at (\p) {\lab};
+    }
+    % surface point
+    \coordinate (S) at (3.55,2.22);
+    \foreach \p in {B0,B1,B2,B3} \draw[nedopurple!60,thin] (S)--(\p);
+    \fill[nedored] (S) circle (1.9pt);
+    \node[below right,fill=white,fill opacity=0.78,text opacity=1,inner sep=1pt] at (S) {$\bx_i$};
+    % affine map indication
+    \draw[nedogray,dashed,->] (2.7,3.45) -- (3.25,3.82);
+    \node[left,nedogray,fill=white,fill opacity=0.8,text opacity=1,inner sep=1pt] at (2.64,3.45) {$\bp$};
+    \fill[nedogray] (2.7,3.45) circle (1.4pt);
+    \node[align=center,text width=7.0cm] at (2.7,-0.05)
+      {(b) World space: the affine map sends $\bar{\by}_k$ to $\by_k$; every surface vertex is $\bx_i=\sum_k w_{i,k}\by_k$.};
+  \end{scope}
+\end{tikzpicture}
+\caption{Inertia-aligned four-node proxy for an affine body. (a) In the rest space the four proxy vertices (teal) are obtained by applying $\bR\bLambda^{1/2}$ to the standard tetrahedron, so their covariance matches the body covariance (dashed ellipse). (b) In world space the same affine map drives the body and the proxy; the highlighted surface vertex $\bx_i$ is an exact fixed combination of the four current proxy nodes with constant weights $w_{i,k}$.}
+\label{fig:proxy}
+\end{figure}
+
+\subsection{Gradients of the incremental potential in proxy coordinates}
+In proxy coordinates, the incremental potential of Eq.~\eqref{eq:abd-ip} is
+\begin{equation}
+G(\bY) = \sum_{b}\left[\frac{1}{2h^2}\frac{m_b}{4}\sum_{k=0}^3\|\by_{b,k}-\tilde{\by}_{b,k}\|^2 + m_b\bg^\top\bp_b + \kappa_b V_b\|\bA_b\bA_b^\top-I_3\|_F^2\right] + E_c(\bx(\bY)) + E_f(\bx(\bY),\bx^t),
+\label{eq:proxy-ip}
+\end{equation}
+where $\bp_b = \frac14\sum_k\by_{b,k}$, $\bA_b=\bY_b^\top\bB_b$, and $\bg$ is gravitational acceleration. Differentiating with respect to a proxy node gives
+\begin{equation}
+\bg_{b,k} = \frac{\partial G}{\partial\by_{b,k}}
+= \frac{m_b}{4h^2}\bigl(\by_{b,k}-\tilde{\by}_{b,k}\bigr) + \frac{m_b}{4}\bg
++ \bP_b \bB_{b,k} + \sum_{i=1}^{N_b} w_{b,i,k}\,\bg_i^{\mathrm{surf}},
+\label{eq:proxy-gradient}
+\end{equation}
+where $\bB_{b,k}\in\R^3$ is row $k$ of $\bB_b$,
+\begin{equation}
+\bP_b = \frac{\partial}{\partial\bA}\left(\kappa_b V_b\|\bA\bA^\top-I_3\|_F^2\right)\bigg|_{\bA=\bA_b}
+= 4\kappa_b V_b(\bA_b\bA_b^\top-I_3)\bA_b,
+\label{eq:ortho-grad}
+\end{equation}
+and $\bg_i^{\mathrm{surf}} = \partial(E_c+E_f)/\partial\bx_i$ is the contact and friction gradient on surface vertex $i$. The last term in Eq.~\eqref{eq:proxy-gradient} follows from Eq.~\eqref{eq:affine-bijection}: each surface gradient is distributed to the four proxy nodes with the same constant weights used to reconstruct the surface. In the implementation, surface gradients are computed on the concatenated surface and accumulated into proxy gradients with atomic additions weighted by $w_{b,i,k}$. Pinned bodies have zero node gradients and fixed proxies.
+
+\subsection{Eigenvalue floor for slender bodies}
+\label{sec:floor}
+The inverse square root $\bLambda^{-1/2}$ in Eq.~\eqref{eq:B-matrix} requires positive principal moments. A thin wire link can have one covariance eigenvalue orders of magnitude below the largest. For a chain link of radius $0.04$\,m and wire radius $0.0035$\,m, the raw eigenvalue ratios are $(4.5\times10^{-4},\,2.0\times10^{-1},\,1)$. Large entries of $\bB_b$ along the thin axis make the orthogonality gradient and barycentric weights sensitive to this small moment, and the rest proxy becomes nearly planar (Fig.~\ref{fig:floor}, left). We optionally replace each covariance eigenvalue by
+\begin{equation}
+\sigma_i^2 \;\leftarrow\; \max\!\bigl(\sigma_i^2,\;\epsilon_\lambda\,\sigma_{\max}^2\bigr),
+\label{eq:eigen-floor}
+\end{equation}
+with a floor $\epsilon_\lambda\in[0,1)$ (no floor when $\epsilon_\lambda=0$). The floor leaves the dominant principal axes unchanged and caps the proxy condition number at $\epsilon_\lambda^{-1/2}$. For the chain link with $\epsilon_\lambda=0.10$, the condition number drops from $47.1$ to $3.16$, $\|\bB_b\|_F$ drops from $301$ to $25.5$, and the proxy becomes well shaped (Fig.~\ref{fig:floor}, right). The floor is stored per body, so compact objects keep their exact covariance.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\footnotesize]
+  % (a) proxy without floor
+  \begin{scope}
+    \coordinate (P0) at (2.84,2.56);
+    \coordinate (P1) at (0.46,2.68);
+    \coordinate (P2) at (0.15,2.32);
+    \coordinate (P3) at (3.15,2.44);
+    \draw[thick,nedogray!80] (P0)--(P1)--(P2)--(P0)--(P3)--(P1);
+    \draw[thick,nedogray!80,dashed] (P2)--(P3);
+    \foreach \p in {P0,P1,P2,P3} \fill[nedogray!80] (\p) circle (1.4pt);
+    \node[align=center,text width=3.5cm] at (1.65,-0.05)
+      {(a) $\epsilon_\lambda=0$: planar proxy; $\kappa=47.1$, $\|\bB\|_F=301$.};
+  \end{scope}
+  % (b) proxy with floor 0.10
+  \begin{scope}
+    \coordinate (Q0) at (6.29,2.76);
+    \coordinate (Q1) at (3.91,3.19);
+    \coordinate (Q2) at (3.60,1.91);
+    \coordinate (Q3) at (6.60,2.34);
+    \draw[thick,nedoteal] (Q0)--(Q1)--(Q2)--(Q0)--(Q3)--(Q1);
+    \draw[thick,nedoteal,dashed] (Q2)--(Q3);
+    \foreach \p in {Q0,Q1,Q2,Q3} \fill[nedoteal] (\p) circle (1.4pt);
+    \node[align=center,text width=3.5cm] at (5.1,-0.05)
+      {(b) $\epsilon_\lambda=0.10$: non-degenerate proxy; $\kappa=3.16$, $\|\bB\|_F=25.5$.};
+  \end{scope}
+  % (c) aspect ratio against floor
+  \begin{scope}[shift={(8.45,0.35)}]
+    \begin{axis}[
+      width=6.35cm,height=4.75cm,
+      xmode=log, ymode=log,
+      xmin=1e-4, xmax=1, ymin=1, ymax=100,
+      xlabel={floor $\epsilon_\lambda$},
+      ylabel={$\sqrt{\lambda_{\max}/\lambda_{\min}^{\mathrm{eff}}}$},
+      grid=major, grid style={nedogray!20},
+      tick label style={font=\scriptsize}, label style={font=\scriptsize}
+    ]
+    \addplot[thick,nedoblue,domain=1e-4:1,samples=120] {1/sqrt(max(0.00045143,x))};
+    \addplot[only marks,mark=*,mark size=1.8pt,nedoorange] coordinates {(0.10,3.1623)};
+    \node[anchor=south west,nedoorange,font=\scriptsize] at (axis cs:0.10,3.1623) {$0.10$};
+  \end{axis}
+  \end{scope}
+\end{tikzpicture}
+\caption{Effect of the covariance eigenvalue floor on the chain-link proxy. (a) Without a floor the smallest covariance axis is $4.5\times10^{-4}$ of the largest, and the four rest proxy vertices lie almost in a plane. (b) With $\epsilon_\lambda=0.10$ the proxy becomes a non-degenerate tetrahedron while the two dominant principal axes remain identical to those of the body. (c) The condition number $\sqrt{\lambda_{\max}/\lambda_{\min}^{\mathrm{eff}}}$ as a function of the floor; the orange point marks the value $0.10$ used for thin links.}
+\label{fig:floor}
+\end{figure}
+
+\subsection{Construction summary}
+For a body with rest surface vertices $\bar{\bx}_i$ and triangle faces, the solver computes the volume $V$, center of mass $\bar{\bx}_c$, and covariance $\bSigma$ by tetrahedral decomposition of each triangle. After centering the vertices at $\bar{\bx}_c$, we eigendecompose $\bSigma=\bR\bLambda\bR^\top$, optionally apply the floor in Eq.~\eqref{eq:eigen-floor}, and build
+\begin{equation}
+\bar{\bY}=\hat{\bY}\bLambda^{1/2}\bR^\top,\qquad
+\bB=\frac14\hat{\bY}\bLambda^{-1/2}\bR^\top,\qquad
+\bW=\bar{\bX}_c\bB^\top+\frac14\mathbf{1}_{N_b}\mathbf{1}_4^\top,
+\label{eq:summary-construction}
+\end{equation}
+where $\bar{\bX}_c$ is the centered vertex matrix. The current surface is $\bX=\bW\bY$, the current linear map is $\bA=\bY^\top\bB$, and the current center is $\bp=\frac14\mathbf{1}_4^\top\bY$. Proxy velocities start from the body linear and angular velocities and evolve through accepted proxy positions; surface velocities follow from the affine map. A pinned body keeps its proxy fixed, and its gradient and update are masked out.
+
+\section{Training-Free Neural Solver for Affine Bodies}
+
+\subsection{Network interface on the \texorpdfstring{$K_4$}{K4} proxy graph}
+Each affine body contributes four graph nodes. We connect all pairs of proxy nodes, giving the complete graph $K_4$ (with self loops in the network convention). On this graph, the one-ring mean aggregation of NeDO is the exact average over the four nodes of the same body, and it introduces no cross-body coupling. We use the unchanged pretrained cloth weights with $113{,}574$ learnable parameters and latent width $96$ \cite{zhou2026nedo}.
+
+For each body $b$, the input at node $k$ uses the current gradient $\bg_{b,k}^{(t,j)}$, the previous gradient, and the previous applied displacement $\Delta\by_{b,k}^{(t,j-1)}$. A per-body RMS value $r_b$ is computed over the twelve free entries of the four proxy nodes, and the previous update is divided by the current step scale $\exp(\bs_b)$:
+\begin{equation}
+\bxi_{b,k}^{(t,j)} = \left(
+\operatorname{softclip}\!\left(\frac{\bg_{b,k}^{(t,j)}}{r_b}\right),
+\operatorname{softclip}\!\left(\frac{\bg_{b,k}^{(t,j-1)}}{r_b}\right),
+\operatorname{softclip}\!\left(\frac{\Delta\by_{b,k}^{(t,j-1)}}{\exp(\bs_b^{(t,j-1)})}\right)
+\right) \in \R^9.
+\label{eq:features}
+\end{equation}
+A shared two-layer MLP encodes these features. A mean aggregation block exchanges information among the four nodes, and two heads predict a direction and an update to the log scale:
+\begin{equation}
+\bd_{b,k}^{(t,j)} = \tanh\!\left(\mathrm{MLP}_{v\to d}(\mathrm{LayerNorm}(v_{b,k}^{(t,j)}))\right),
+\qquad
+\bs_b^{(t,j)} = \bs_b^{(t,j-1)} + \mathrm{MLP}_{v\to s}\!\left(\frac14\sum_{k=0}^3 v_{b,k}^{(t,j)}\right),
+\label{eq:scale-head}
+\end{equation}
+\begin{equation}
+\Delta\by_{b,k}^{(t,j)} = \exp(\bs_b^{(t,j)})\odot \bd_{b,k}^{(t,j)}.
+\label{eq:proxy-update}
+\end{equation}
+The implementation stores one log-scale entry per spatial axis for each body (three values broadcast across the four nodes). All entries start at $\log(10^{-4})$ and update by Eq.~\eqref{eq:scale-head}. Each body keeps its own history and scale, while all bodies and cloth share the network parameters. Pinned bodies are masked before the RMS computation and receive zero updates. The RMS value and scale are per body, so the four nodes of a body share one normalization while different bodies remain independent.
+
+\subsection{Unified surface and coupled gradients}
+Cloth vertices, all affine body surfaces, and static collider vertices are concatenated into one surface. We write it as $\bX = [\bX^{\mathrm{cloth}};\,\bX^{\mathrm{abd}};\,\bX^{\mathrm{static}}]$. For each affine body $b$ and surface vertex $i$, the position is evaluated from the proxy nodes by Eq.~\eqref{eq:affine-bijection}. Collision detection produces vertex-triangle and edge-edge pairs across the combined surface. Active pairs are cloth-cloth, cloth-affine, cloth-static, affine-affine between different bodies, and affine-static. Pairs inside one affine body and inside the static collider are excluded. Each pair uses the contact radius, stiffness, and friction configured for its type.
+
+Contact and friction gradients are evaluated on the unified surface. For cloth vertices they enter the cloth energy gradient directly. For affine surface vertices they form the term $\bg_i^{\mathrm{surf}}$ in Eq.~\eqref{eq:proxy-gradient} and are projected to the four proxy nodes of the owning body. Static vertices have zero displacement and are not optimized. Bodies are coupled only through the contact potential: each cloth vertex and each proxy node sees the gradients from contact with all other groups.
+
+\subsection{Affine-preserving truncation}
+For a collision-free surface and a candidate displacement, Divide and Truncate (DAT) computes a safe fraction $\alpha_p\in[0,1]$ for each primitive pair $p$ (vertex-triangle or edge-edge) that would intersect along the linear trajectory, and truncates each vertex displacement to the smallest fraction over its incident pairs \cite{chen2026dat}. A query-sphere budget also keeps each vertex inside the sphere around the last collision-detection anchor, so the cached contact set stays valid for the truncated step. Figure~\ref{fig:dat} shows the per-vertex fractions on a two-dimensional analogue.
+
+For an affine body, truncating each surface vertex independently would violate Eq.~\eqref{eq:affine-bijection}. We therefore truncate the proxy:
+\begin{equation}
+\alpha_b = \min_{i\in \mathcal{V}_b} \alpha_{b,i},
+\qquad
+\by_{b,k}^{t,(j+1)} = \by_{b,k}^{t,(j)} + \alpha_b\,\Delta\by_{b,k}^{t,(j)},
+\qquad k=0,1,2,3,
+\label{eq:affine-dat}
+\end{equation}
+where $\alpha_{b,i}\in[0,1]$ combines the primitive-pair fraction and query-sphere budget of surface vertex $i$. All four proxy nodes advance by the same fraction. The intermediate proxy is $\bY+\alpha_b\Delta\bY$, and every surface vertex moves on the straight line $\bx_i(\alpha)=\bx_i+\alpha\,\Delta\bx_i$ for $\alpha\in[0,\alpha_b]$. Since $\alpha_b\le\alpha_{b,i}$, the body stops before any vertex reaches an unsafe fraction, and the affine relation holds at every iterate. Cloth vertices are truncated individually as in NeDO. If a collision occurs, or a vertex moves past the refresh radius from its anchor, collision detection runs again on the truncated surface.
+
+History updates use the applied displacement:
+\begin{equation}
+\Delta\by_{b,k}^{\mathrm{applied}} = \by_{b,k}^{t,(j+1)}-\by_{b,k}^{t,(j)},
+\qquad
+\bs_b^{\mathrm{stored}} = \min\!\bigl(\bs_b^{t,(j)},\, \log(\tfrac12\gamma r_q)\bigr),
+\label{eq:history-update}
+\end{equation}
+where $r_q$ is the collision query radius and $\gamma$ is the DAT relaxation ratio. The next feature divides the stored displacement by $\exp(\bs_b^{\mathrm{stored}})$. When truncation removes part of the predicted update, the network sees the remaining effective step in the next iteration. The scale is clamped so that one step does not exceed half the query radius.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\footnotesize]
+  % (a) geometric schematic
+  \begin{scope}
+    % ground
+    \fill[pattern=north east lines,pattern color=nedogray!65] (0.5,0.47) rectangle (6.25,0.50);
+    \draw[very thick,nedogray] (0.5,0.50) -- (6.25,0.50);
+    \node[right,nedogray,font=\scriptsize] at (0.52,0.72) {static};
+    \coordinate (O) at (3.35,2.65);
+    % current ellipse
+    \filldraw[fill=nedolight,draw=nedoblue,thick] (O) ellipse (1.85 and 1.18);
+    % proposed ellipse
+    \draw[dashed,nedoorange,thick] ($(O)+(0,-1.38)$) ellipse (1.85 and 1.18);
+    % proxy nodes inside current ellipse
+    \coordinate (N0) at (3.35,3.02);
+    \coordinate (N1) at (4.48,2.66);
+    \coordinate (N2) at (3.22,2.28);
+    \coordinate (N3) at (2.55,2.63);
+    \draw[nedoteal,thick] (N0)--(N1)--(N2)--(N0)--(N3)--(N1);
+    \draw[nedoteal,thick,dashed] (N2)--(N3);
+    \foreach \p in {N0,N1,N2,N3} \fill[nedoteal] (\p) circle (1.3pt);
+    % displacement arrow
+    \draw[->,very thick,nedogray] (5.85,3.1) -- (5.85,2.05)
+      node[midway,right,align=left] {$\Delta\bY$};
+    % highlighted surface point at bottom
+    \fill[nedored] (3.35,1.47) circle (2.0pt);
+    \draw[nedored,->] (3.35,1.47) -- ++(0.0,-0.62);
+    \node[right,nedored,fill=white,inner sep=1pt,font=\scriptsize] at (3.42,0.95) {$\alpha_{b,i}=0.70$};
+    % neighbor dots colored by fraction
+    \fill[nedoorange] ($(O)+({255}:1.85 and 1.18)$) circle (1.5pt);
+    \fill[nedoorange] ($(O)+({285}:1.85 and 1.18)$) circle (1.5pt);
+    \fill[nedosand!80!nedoorange] ($(O)+({240}:1.85 and 1.18)$) circle (1.5pt);
+    \fill[nedosand!80!nedoorange] ($(O)+({300}:1.85 and 1.18)$) circle (1.5pt);
+    \fill[nedoteal!80] ($(O)+({0}:1.85 and 1.18)$) circle (1.5pt);
+    \fill[nedoteal!80] ($(O)+({90}:1.85 and 1.18)$) circle (1.5pt);
+    \fill[nedoteal!80] ($(O)+({180}:1.85 and 1.18)$) circle (1.5pt);
+    \node[align=center,text width=5.8cm] at (3.35,-0.55)
+      {(a) Per-vertex fractions: filled dots are colored from orange ($\alpha<1$) to teal ($\alpha=1$).};
+  \end{scope}
+  % (b) alpha curve
+  \begin{scope}[shift={(7.45,0.35)}]
+    \begin{axis}[
+      width=8.1cm,height=5.3cm,
+      xmin=0,xmax=360,ymin=0.6,ymax=1.05,
+      xtick={0,60,120,180,240,300,360},
+      ytick={0.7,0.8,0.9,1.0},
+      xlabel={boundary angle $\theta$ (deg)},
+      ylabel={safe fraction $\alpha_{b,i}$},
+      grid=major, grid style={nedogray!20},
+      tick label style={font=\scriptsize}, label style={font=\scriptsize}
+    ]
+    \addplot[very thick,nedoblue,domain=0:360,samples=181]
+      {min(1,(0.36+0.22*sin(x))/0.20)};
+    \addplot[dashed,nedored,domain=0:360,samples=2] {0.70};
+    \addplot[only marks,mark=*,mark size=2pt,nedored] coordinates {(270,0.70)};
+    \node[anchor=north west,nedored,font=\scriptsize,yshift=-2pt] at (axis cs:270,0.70) {$\alpha_b=0.70$};
+    \end{axis}
+  \end{scope}
+\end{tikzpicture}
+\caption{Affine-preserving DAT on a two-dimensional analogue. (a) A body is proposed to move downward by $\Delta\bY$ toward a static ground plane. Each surface vertex has a safe fraction $\alpha_{b,i}$ before its linear trajectory reaches the ground. (b) The fraction around the boundary; the bottom vertex has the minimum, and the entire proxy is advanced by $\alpha_b=\min_i\alpha_{b,i}$. The dots on the boundary in (a) match the value of the curve in (b).}
+\label{fig:dat}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\footnotesize]
+  % ================= (a) coupled surface =================
+  \begin{scope}
+    % ground
+    \fill[pattern=north east lines,pattern color=nedogray!55] (0.25,0.22) rectangle (7.85,0.25);
+    \draw[very thick,nedogray] (0.25,0.25) -- (7.85,0.25);
+    % cloth hammock
+    \draw[nedoblue,very thick,smooth,samples=80,domain=0.85:6.35]
+      plot ({\x},{1.05+0.27*(\x-3.6)^2});
+    \foreach \px/\py in {0.85/3.092,1.40/2.357,1.95/1.785,2.50/1.377,3.05/1.132,3.60/1.05,
+                         4.15/1.132,4.70/1.377,5.25/1.785,5.80/2.357,6.35/3.092}
+      \fill[nedoblue] (\px,\py) circle (1.45pt);
+    % pinned endpoints
+    \foreach \px/\py in {0.85/3.092, 6.35/3.092}
+      \fill[nedogray] (\px,\py+0.17) -- (\px+0.09,\py) -- (\px,\py-0.17) -- (\px-0.09,\py) -- cycle;
+    \foreach \px/\py in {0.85/3.092, 6.35/3.092}
+      \fill[nedoblue] (\px,\py) circle (1.55pt);
+    \draw[->,nedogray,thin] (0.60,2.66) -- (0.82,2.94);
+    \node[left,nedogray,font=\scriptsize] at (0.60,2.64) {pinned};
+
+    % affine body A (on cloth) with four-node proxy
+    \filldraw[fill=nedomint,draw=nedoteal,thick] (3.35,1.95) circle (0.82);
+    \coordinate (A0) at (3.35,2.46);
+    \coordinate (A1) at (2.86,1.56);
+    \coordinate (A2) at (3.85,1.58);
+    \coordinate (A3) at (3.38,1.94);
+    \draw[nedoteal!65!black,thick] (A0)--(A1)--(A2)--(A0);
+    \draw[nedoteal!65!black,thick] (A3)--(A0);
+    \draw[nedoteal!65!black,thick] (A3)--(A1);
+    \draw[nedoteal!65!black,thick] (A3)--(A2);
+    \foreach \p in {A0,A1,A2,A3} \fill[nedoteal!65!black] (\p) circle (1.5pt);
+
+    % affine body B (on ground) with four-node proxy
+    \filldraw[fill=nedomint,draw=nedoteal,thick] (7.20,0.75) circle (0.50);
+    \coordinate (B0) at (7.20,1.07);
+    \coordinate (B1) at (6.91,0.56);
+    \coordinate (B2) at (7.50,0.57);
+    \coordinate (B3) at (7.23,0.77);
+    \draw[nedoteal!65!black,thick] (B0)--(B1)--(B2)--(B0);
+    \draw[nedoteal!65!black,thick] (B3)--(B0);
+    \draw[nedoteal!65!black,thick] (B3)--(B1);
+    \draw[nedoteal!65!black,thick] (B3)--(B2);
+    \foreach \p in {B0,B1,B2,B3} \fill[nedoteal!65!black] (\p) circle (1.2pt);
+
+    % contact pairs
+    \filldraw[fill=nedoorange,draw=white,thick] (3.35,1.09) circle (1.8pt);
+    \filldraw[fill=nedored,draw=white,thick] (7.20,0.27) circle (1.8pt);
+    \draw[->,nedoorange,thin] (2.95,0.78) -- (3.31,1.03);
+    \node[nedoorange,anchor=east,font=\scriptsize] at (2.95,0.75) {cloth--ABD};
+    \draw[->,nedored,thin] (6.35,0.48) -- (7.12,0.32);
+    \node[nedored,anchor=east,font=\scriptsize] at (6.35,0.46) {ABD--static};
+
+    % labels for cloth and proxy
+    \draw[->,nedoblue,thin] (4.72,2.93) -- (4.70,1.45);
+    \node[nedoblue,font=\scriptsize] at (4.78,3.02) {cloth};
+    \draw[->,nedoteal!65!black,thin] (3.35,3.02) -- (3.35,2.50);
+    \node[nedoteal!65!black,font=\scriptsize] at (3.35,3.12) {4-node proxy};
+
+    \node[align=center,text width=7.5cm] at (3.95,-0.58)
+      {(a) Coupled surface: cloth vertices (blue), affine bodies with four-node proxies (teal), and a static collider. Orange and red dots mark cloth--ABD and ABD--static contact pairs.};
+  \end{scope}
+
+  % ================= (b) gradient pullback =================
+  \begin{scope}
+    % affine body
+    \filldraw[fill=nedomint,draw=nedoteal,thick] (12.8,3.65) ellipse (2.5 and 1.45);
+
+    % cloth segment below the surface
+    \draw[nedoblue,very thick] (9.80,2.38) -- (10.45,2.52) -- (11.15,2.48) -- (11.85,2.38) -- (12.85,2.50);
+    \foreach \px/\py in {9.80/2.38,10.45/2.52,11.15/2.48,11.85/2.38,12.85/2.50}
+      \fill[nedoblue] (\px,\py) circle (1.35pt);
+    \node[nedoblue,font=\scriptsize] at (11.35,2.16) {cloth};
+
+    % surface vertex S on the affine boundary
+    \coordinate (S) at (10.451,3.154);
+    \filldraw[fill=nedored,draw=white,thick] (S) circle (1.9pt);
+    \node[nedored,font=\scriptsize,anchor=south east] at (10.33,3.27) {$\bx_i$};
+
+    % contact distance
+    \draw[dashed,nedored,thick] (S) -- (10.45,2.52);
+    \node[nedored,anchor=west,font=\scriptsize] at (10.53,2.86) {$d_p$};
+
+    % surface gradient
+    \draw[->,very thick,nedopurple] (S) -- (9.84,2.60);
+    \node[nedopurple,anchor=east,font=\scriptsize] at (9.78,2.78) {$\bg_i^{\mathrm{surf}}$};
+
+    % four proxy nodes
+    \coordinate (Y0) at (13.15,4.55);
+    \coordinate (Y1) at (11.55,3.35);
+    \coordinate (Y2) at (14.25,3.25);
+    \coordinate (Y3) at (12.95,3.72);
+    \foreach \p in {Y0,Y1,Y2,Y3}
+      \draw[-{Stealth[length=1.5mm]},nedopurple!65,thin] (S) -- (\p);
+    \draw[nedoteal!65!black,thick] (Y0)--(Y1)--(Y2)--(Y0);
+    \draw[nedoteal!65!black,thick] (Y3)--(Y0);
+    \draw[nedoteal!65!black,thick] (Y3)--(Y1);
+    \draw[nedoteal!65!black,thick] (Y3)--(Y2);
+    \foreach \p in {Y0,Y1,Y2,Y3} \fill[nedoteal!65!black] (\p) circle (2pt);
+    \node[above right,fill=white,fill opacity=0.8,text opacity=1,inner sep=1pt,font=\scriptsize] at (Y0) {$\by_0$};
+    \node[below left,fill=white,fill opacity=0.8,text opacity=1,inner sep=1pt,font=\scriptsize] at (Y1) {$\by_1$};
+    \node[right,fill=white,fill opacity=0.8,text opacity=1,inner sep=1pt,font=\scriptsize] at (Y2) {$\by_2$};
+    \node[below right,fill=white,fill opacity=0.8,text opacity=1,inner sep=1pt,font=\scriptsize] at (Y3) {$\by_3$};
+
+    \node[font=\small] at (13.55,1.78) {$\bg_{\by_{b,k}} \mathrel{+}= w_{b,i,k}\,\bg_i^{\mathrm{surf}}$};
+
+    \node[align=center,text width=7.2cm] at (12.35,-0.58)
+      {(b) The contact gradient at surface vertex $\bx_i$ is distributed to the four proxy nodes with constant weights $w_{b,i,k}$.};
+  \end{scope}
+\end{tikzpicture}
+\caption{Coupled surface and gradient pullback. (a) Cloth, two affine bodies, and a static collider are handled by one collision system; the teal tetrahedra inside the bodies are their four-node proxies. (b) A contact gradient $\bg_i^{\mathrm{surf}}$ on an affine surface vertex $\bx_i$ contributes to each proxy-node gradient with the corresponding constant weight.}
+\label{fig:scene}
+\end{figure}
+
+\subsection{One time step of the coupled solver}
+Algorithm~\ref{alg:step} summarizes one physical time step. The inertial target is computed from the current proxy positions and velocities. It uses the adaptive gravity initialization of Vertex Block Descent (VBD) \cite{chen2024vbd} with a center-of-mass-consistent shift, so spinning bodies do not acquire shear motion. The initial guess is projected by DAT onto the collision-free set. Each of the $K$ iterations computes the current gradient, applies the shared NeDO update to cloth and every affine body, projects the combined proposal through DAT, and stores the applied displacement in the history. After $K$ iterations, velocities are computed as the accepted position difference divided by $h$, and the next step starts from the accepted state. Increasing $K$ keeps reducing the residual of Eq.~\eqref{eq:proxy-ip}; decreasing $K$ gives faster simulation. The iteration budget is selected at run time.
+
+\begin{algorithm}[t]
+\caption{One time step of the training-free NeDO solver for coupled cloth, affine bodies, and static colliders.}
+\label{alg:step}
+\begin{algorithmic}[1]
+\Require cloth state $\bX^{t,\mathrm{cloth}},\bV^{t,\mathrm{cloth}}$; affine proxy states $\{\bY_b^t,\bV_b^t,\mathcal{H}_b\}$; static surface; histories; shared pretrained network $\theta$; time step $h$; budget $K$; contact parameters
+\Ensure accepted states and updated histories
+\State Compute inertial targets for cloth and affine proxies (adaptive gravity shift per body); apply pin targets
+\State Detect contacts on the start-of-step unified surface; project the initial guess by DAT
+\For{$j=0,\dots,K-1$}
+  \State Evaluate unified surface $\bX^{(j)}=[\bX^{\mathrm{cloth},(j)};\{\bx_i(\bY_b^{(j)})\};\bX^{\mathrm{static}}]$ and refresh contacts if any anchor displacement exceeds the refresh radius
+  \State Compute cloth energy gradient and affine gradients in Eq.~\eqref{eq:proxy-gradient}: internal terms plus surface contact/friction gradients projected by $w_{b,i,k}$; set pinned body gradients to zero
+  \State Cloth update $\Delta\bX^{\mathrm{cloth}}$ via the shared network on the cloth graph; batched affine updates $\Delta\bY_b$ via the shared network on $K_4$ with per-body RMS and history
+  \State Propose $\bY_b^{+}=\bY_b^{(j)}+\Delta\bY_b$ and cloth proposal; pack proposed unified surface
+  \State Compute per-vertex DAT fractions and query-sphere budgets; set $\alpha_b=\min_i\alpha_{b,i}$; commit $\bY_b^{(j+1)}=\bY_b^{(j)}+\alpha_b(\bY_b^{+}-\bY_b^{(j)})$ and cloth truncation
+  \State Store applied displacements and predicted clamped log scales in histories; set $\bX^{\mathrm{cloth},(j+1)}$
+\EndFor
+\State $\bV_b^{t+1}=(\bY_b^{t,(K)}-\bY_b^t)/h$; update cloth velocity; return
+\end{algorithmic}
+\end{algorithm}
+
+\section{Properties and Implementation Details}
+
+\subsection{Exactness and compatibility with the learned solver}
+When $\epsilon_\lambda=0$, the proxy construction preserves the affine kinematics and kinetic energy of each body exactly. The map $\by\mapsto(\bA_b,\bp_b)$ is a bijection, the surface reconstruction is exact, and the proxy mass matrix is a scalar multiple of the identity. NeDO's feature normalization, isotropic update direction, and per-body scale therefore operate on coordinates with one unit and one metric. The only change to the network input is the graph topology: four fully connected nodes per body. For $K_4$ with self loops, mean aggregation is the exact average over the four nodes, so a batched implementation can compute it as a dense mean over the node dimension without a sparse graph. The updates match those of the original learned optimizer on a four-vertex tetrahedron, a mesh type that the pretrained network handles zero-shot \cite{zhou2026nedo}.
+
+Contact handling also stays compatible with the learned iteration. Eq.~\eqref{eq:proxy-ip} is the same incremental potential that ABD minimizes, so every iterate is an ordinary optimization state, the network receives the exact gradient with respect to proxy coordinates, and DAT can be applied after every update. The common fraction $\alpha_b$ keeps every surface vertex on a straight line between its current and proposed positions. No retraining on truncated states is needed: the history stores the applied displacement, so truncation appears in the next feature as a smaller effective step, as it does for cloth vertices.
+
+\subsection{Coupled scenes and implementation}
+The implementation builds the coupled system from cloth (optional), affine bodies, and static colliders. Collision detection excludes intra-body pairs for affine bodies and static-static pairs. When cloth is present, its energy gradient and the affine internal gradients are computed in the same iteration. Contact and friction gradients use one barrier potential on the combined surface, with separate stiffness, radius, and friction for cloth-cloth, cloth-affine, affine-affine, and collider pairs. Static colliders are fixed and have zero displacement; they take part in collision detection and DAT truncation, but not in the network batch.
+
+Two scene families exercise the solver (Fig.~\ref{fig:scene}). In the hammock-cascade scene, a cloth sheet hangs from pinned corner patches while affine bodies of different shapes fall onto it above a static ground. In the chain-net scenes, interlocked elongated chain links form a lattice in alternating rows, the border links are pinned, and additional affine bodies are dropped onto the net. Each link uses the covariance eigenvalue floor with $\epsilon_\lambda=0.10$, while the falling bodies use exact covariance. Every dynamic body has its own four-node proxy, history, and log-scale, and all share the single pretrained network with the cloth when cloth is present.
+
+Algorithm~\ref{alg:step} maps directly to the implementation: geometry and proxy construction are in \texttt{nedo/abd/geometry.py}; packed proxy, weights, and surface topology are in \texttt{model.py}; kernels for the internal affine gradient, contact gradient projection, and affine-preserving DAT commit are in \texttt{kernels.py}; batched $K_4$ inference with shared weights is in \texttt{network.py}; and the coupled stepping loop, unified collision, pinning, and history updates are in \texttt{solver.py}. The implementation uses PyTorch for the network and NVIDIA Warp for gradients, collision detection, and DAT truncation. Unit checks cover the kinetic-energy identity and affine bijection of the proxy, finite-difference agreement of the internal affine gradient, equivalence of batched $K_4$ inference to the original learned optimizer, and penetration-free cloth-affine-static stepping.
+
+\begin{thebibliography}{5}
+
+\bibitem{lan2022abd}
+Lei Lan, Danny M. Kaufman, Minchen Li, Chenfanfu Jiang, and Yin Yang.
+\newblock Affine Body Dynamics: Fast, Stable and Intersection-free Simulation of Stiff Materials.
+\newblock \emph{arXiv:2201.10022}, 2022.
+
+\bibitem{li2020ipc}
+Minchen Li, Zachary Ferguson, Teseo Schneider, Timothy Langlois, Denis Zorin, Daniele Panozzo, Chenfanfu Jiang, and Danny M. Kaufman.
+\newblock Incremental Potential Contact: Intersection- and Inversion-free, Large-Deformation Dynamics.
+\newblock \emph{ACM Transactions on Graphics (SIGGRAPH)}, 39(4), 2020.
+
+\bibitem{zhou2026nedo}
+Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, and Anka He Chen.
+\newblock Neural Deformable Optimizer.
+\newblock 2026.
+
+\bibitem{chen2026dat}
+Anka He Chen, Jerry Hsu, Youssef Ayman, and Miles Macklin.
+\newblock Divide and Truncate: A Penetration and Inversion Free Framework for Coupled Multi-Physics System.
+\newblock In \emph{ACM SIGGRAPH Conference Papers}, 2026.
+
+\bibitem{chen2024vbd}
+Anka He Chen, Ziheng Liu, Yin Yang, and Cem Yuksel.
+\newblock Vertex Block Descent.
+\newblock \emph{ACM Transactions on Graphics (SIGGRAPH)}, 43(4), 2024.
+
+\end{thebibliography}
+
+\end{document}
