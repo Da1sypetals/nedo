@@ -38,6 +38,8 @@ class ABDBodySpec:
     linear_velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
     angular_velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
     ortho_stiffness: float | None = None
+    inertia_eigen_floor: float | None = None
+    friction: float | None = None
     pinned: bool = False
 
 
@@ -54,6 +56,7 @@ class ABDModel:
     mass: torch.Tensor                # (B,) float32
     node_mass: torch.Tensor           # (B,) float32 (= mass / 4)
     ortho_stiffness: torch.Tensor     # (B,) float32
+    group_friction: torch.Tensor      # (B + 1,) float32; last entry is the static group floor
     pinned: torch.Tensor              # (B,) bool
     surface_rest: torch.Tensor        # (N_a, 3) float32 initial world surface positions
     surface_faces: torch.Tensor       # (F_a, 3) int64
@@ -107,6 +110,7 @@ def build_abd_model(
     volumes = []
     masses = []
     kappas = []
+    frictions = []
     pinned_flags = []
 
     surf_rest_list = []
@@ -120,7 +124,7 @@ def build_abd_model(
 
     v_offset = 0
     for b, spec in enumerate(specs):
-        proxy = build_inertia_proxy(spec.vertices, spec.faces)
+        proxy = build_inertia_proxy(spec.vertices, spec.faces, eigen_floor=spec.inertia_eigen_floor)
         vol = proxy["volume"]
         mass = float(spec.density) * vol
         rot = _euler_xyz_matrix(spec.rotation_degrees)
@@ -152,6 +156,7 @@ def build_abd_model(
         volumes.append(vol)
         masses.append(mass)
         kappas.append(config.ortho_stiffness if spec.ortho_stiffness is None else float(spec.ortho_stiffness))
+        frictions.append(config.abd_friction if spec.friction is None else float(spec.friction))
         pinned_flags.append(bool(spec.pinned))
 
         surf_rest_list.append(world_surf)
@@ -184,6 +189,7 @@ def build_abd_model(
         mass=mass_t,
         node_mass=mass_t * 0.25,
         ortho_stiffness=_f32(kappas),
+        group_friction=_f32(frictions + [float(config.abd_friction)]),
         pinned=torch.as_tensor(pinned_flags, dtype=torch.bool, device=device),
         surface_rest=_f32(np.concatenate(surf_rest_list, axis=0)),
         surface_faces=_i64(np.concatenate(surf_faces_list, axis=0)),

@@ -252,7 +252,8 @@ def _run_abd_rollout(path: Path, checkpoint_path: Path, output_dir: Path, plan: 
                     compute_energy=measure_step,
                 )
             if step % save_stride == 0 or step == steps:
-                recorder.record(state.frame, _dynamic_surface(), body)
+                actual_body = state.static_positions if state.static_positions is not None else body
+                recorder.record(state.frame, _dynamic_surface(), actual_body)
             if measure_step:
                 elapsed = time.monotonic() - started
                 row = {
@@ -277,7 +278,12 @@ def _run_abd_rollout(path: Path, checkpoint_path: Path, output_dir: Path, plan: 
         raise
     finally:
         if recorder.saved_steps[-1] != state.frame:
-            recorder.record(state.frame, _dynamic_surface(), scene.body_at(state.frame * dt))
+            actual_body = (
+                state.static_positions
+                if state.static_positions is not None
+                else scene.body_at(state.frame * dt)
+            )
+            recorder.record(state.frame, _dynamic_surface(), actual_body)
         result = {
             "case": path.stem,
             "weights": str(checkpoint_path),

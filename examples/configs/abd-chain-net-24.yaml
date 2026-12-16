@@ -1,0 +1,51 @@
+base_config: ../../config.yaml
+material:
+  density: 0.2
+  friction: 0.5
+physics:
+  dt: 0.01
+  gravity: 9.81
+  body_contact_radius: 0.0020
+  body_contact_stiffness: 2000.0
+  cloth_contact_radius: 0.0020
+  cloth_contact_stiffness: 2000.0
+abd:
+  ortho_stiffness: 2000000.0
+  damping_rate: 0.80
+  abd_contact_radius: 0.0020
+  abd_contact_stiffness: 2000.0
+  abd_friction: 0.15
+  abd_cloth_contact_radius: 0.0020
+  abd_cloth_contact_stiffness: 2000.0
+  abd_cloth_friction: 0.15
+solver:
+  iterations: 30
+  cuda_graph: false
+  dat: true
+  query_radius: 0.010
+  filter_rings: 1
+  reuse_contacts: true
+  initialization: adaptive
+save_stride: 10
+check_stride: 20
+scene:
+  type: chain_net_abd
+  grid_size: 24
+  border_width: 2
+  ring_radius: 0.04
+  ring_wire_fill_ratio: 0.50
+  ring_density: 1000.0
+  ring_inertia_eigen_floor: 0.10
+  ring_major_segments: 56
+  ring_minor_segments: 8
+  duration: 5.0
+render:
+  center: [0.0, -0.55, 0.0]
+  parallel_scale: 2.35
+  direction: [0.9, 1.5, 1.7]
+  background: "#ffffff"
+  colors: ["#b9bdc4"]
+  fixed_component_start: 576
+  fixed_color: "#3f63b8"
+  resolution: [900, 900]
+  flat_components: []

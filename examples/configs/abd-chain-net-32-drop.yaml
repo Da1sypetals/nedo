@@ -1,0 +1,108 @@
+base_config: ../../config.yaml
+material:
+  density: 0.2
+  friction: 0.5
+physics:
+  dt: 0.01
+  gravity: 9.81
+  body_contact_radius: 0.0020
+  body_contact_stiffness: 2000.0
+  cloth_contact_radius: 0.0020
+  cloth_contact_stiffness: 2000.0
+abd:
+  ortho_stiffness: 2000000.0
+  damping_rate: 0.80
+  abd_contact_radius: 0.0020
+  abd_contact_stiffness: 2000.0
+  abd_friction: 0.15
+  abd_cloth_contact_radius: 0.0020
+  abd_cloth_contact_stiffness: 2000.0
+  abd_cloth_friction: 0.15
+solver:
+  iterations: 30
+  cuda_graph: true
+  dat: true
+  query_radius: 0.010
+  filter_rings: 1
+  reuse_contacts: true
+  initialization: adaptive
+save_stride: 10
+check_stride: 20
+scene:
+  type: chain_net_drop_abd
+  grid_size: 32
+  border_width: 2
+  ring_radius: 0.04
+  ring_straight_ratio: 2.5
+  ring_wire_fill_ratio: 0.4601
+  ring_minor_radius: 0.005238
+  ring_density: 1000.0
+  ring_inertia_eigen_floor: 0.10
+  ring_major_segments: 56
+  ring_minor_segments: 8
+  corner_drop_radius_unit: 0.025
+  corner_drop_clearance: 0.65
+  corner_drop_downward_speed: 3.0
+  corner_drop_border_gap: 0.08
+  corner_drop_density: 100.0
+  corner_drop_friction: 0.50
+  corner_drop_subdivisions: 1
+  corner_drop_round_sphere: true
+  corner_drop_edge_midpoints: true
+  corner_drops:
+    - corner: [-1.0, -1.0]
+      radius_ratio: 8.0
+      rotation_degrees: [10.0, 20.0, 15.0]
+    - corner: [1.0, -1.0]
+      radius_ratio: 8.0
+      rotation_degrees: [-15.0, 32.0, -22.0]
+    - corner: [-1.0, 1.0]
+      radius_ratio: 7.0
+      rotation_degrees: [22.0, -18.0, 38.0]
+    - corner: [1.0, 1.0]
+      radius_ratio: 6.0
+      rotation_degrees: [8.0, 45.0, 12.0]
+  center_drops:
+    - offset: [-0.42, 0.35]
+      radius_ratio: 6.0
+      clearance: 1.30
+      linear_velocity: [0.0, -24.0, 0.0]
+      rotation_degrees: [20.0, 15.0, 10.0]
+    - offset: [0.42, 0.35]
+      radius_ratio: 6.0
+      clearance: 1.30
+      linear_velocity: [0.0, -24.0, 0.0]
+      rotation_degrees: [-25.0, 30.0, -18.0]
+    - offset: [0.0, -0.38]
+      radius_ratio: 6.0
+      clearance: 1.30
+      linear_velocity: [0.0, -24.0, 0.0]
+      rotation_degrees: [10.0, -40.0, 25.0]
+  duration: 24.0
+render:
+  center: [0.0, -0.10, 0.0]
+  parallel_scale: 2.60
+  direction: [0.9, 1.5, 1.7]
+  background: "#ffffff"
+  colors: ["#b9bdc4"]
+  component_color_ranges:
+    - start: 0
+      end: 1024
+      color: "#b9bdc4"
+    - start: 1024
+      end: 1035
+      colors:
+        [
+          "#e39a3b", "#378f9e", "#a85aa5", "#d85c45",
+          "#7d9c3c", "#c97fa4", "#c9a227", "#8c6d46",
+          "#4a7fd1", "#d96c5c", "#5fae7e",
+        ]
+    - start: 1035
+      color: "#3f63b8"
+  resolution: [900, 900]
+  fps: 30
+  flat_components:
+    [
+      1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031,
+      1032, 1033, 1034,
+    ]

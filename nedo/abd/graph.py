@@ -17,6 +17,7 @@ from .kernels import (
     abd_apply_cloth_and_reduce_alpha,
     abd_apply_pins,
     abd_commit_proxy,
+    abd_commit_static,
     abd_eval_surface,
     abd_eval_surface_and_refresh,
     abd_internal_gradient,
@@ -45,6 +46,8 @@ class ABDIterationGraph:
         self.n_cloth = solver.collision.n_cloth
         self.n_abd = solver.collision.n_abd
         self.n_abd_end = solver.collision.n_abd_end
+        self.n_static = solver.collision.n_static
+        self.num_static_comps = solver.collision.num_static_comps
         self.n_total = solver.collision.n_total
         self.num_bodies = solver.abd_model.num_bodies
 
@@ -103,6 +106,8 @@ class ABDIterationGraph:
         self.refresh = torch.zeros(1, dtype=torch.int32, device=self.device)
         self.body_alpha = torch.ones(self.num_bodies, dtype=torch.float32, device=self.device)
         self.body_budget_hit = torch.zeros(self.num_bodies, dtype=torch.int32, device=self.device)
+        self.static_alpha = torch.ones(self.num_static_comps, dtype=torch.float32, device=self.device)
+        self.static_budget_hit = torch.zeros(self.num_static_comps, dtype=torch.int32, device=self.device)
 
         self.status_wp = from_torch(self.status)
         self.pair_counts_wp = from_torch(self.pair_counts)
@@ -110,6 +115,8 @@ class ABDIterationGraph:
         self.refresh_wp = from_torch(self.refresh)
         self.body_alpha_wp = from_torch(self.body_alpha)
         self.body_budget_hit_wp = from_torch(self.body_budget_hit)
+        self.static_alpha_wp = from_torch(self.static_alpha)
+        self.static_budget_hit_wp = from_torch(self.static_budget_hit)
 
         self._capture(state, surf_cur, surf_start, pin_targets, static_pos)
 
@@ -280,6 +287,7 @@ class ABDIterationGraph:
                 self.n_abd_end,
                 col.static_group,
                 *cparams,
+                solver._group_friction_wp,
                 epsilon,
                 self.pair_counts_wp,
                 vt_stride,
@@ -303,6 +311,7 @@ class ABDIterationGraph:
                 self.n_abd_end,
                 col.static_group,
                 *cparams,
+                solver._group_friction_wp,
                 epsilon,
                 float(solver.config.edge_eps),
                 self.pair_counts_wp,
@@ -370,6 +379,11 @@ class ABDIterationGraph:
                 abd_reset_dat_buffers,
                 self.num_bodies,
                 inputs=[self.body_alpha_wp, self.body_budget_hit_wp],
+            )
+            wp.launch(
+                abd_reset_dat_buffers,
+                self.num_static_comps,
+                inputs=[self.static_alpha_wp, self.static_budget_hit_wp],
             )
             wp.launch(
                 _init_projection,
@@ -441,6 +455,7 @@ class ABDIterationGraph:
                     dat._disp_wp,
                     dat._fractions_wp,
                     solver._vert_body_wp,
+                    col._static_vert_comp_wp,
                     self.n_cloth,
                     self.n_abd_end,
                     dat.radius,
@@ -448,6 +463,8 @@ class ABDIterationGraph:
                     from_torch(self.surf_out, dtype=wp.vec3),
                     self.body_alpha_wp,
                     self.body_budget_hit_wp,
+                    self.static_alpha_wp,
+                    self.static_budget_hit_wp,
                     self.refresh_wp,
                 ],
             )
@@ -476,6 +493,23 @@ class ABDIterationGraph:
                     self.refresh_wp,
                 ],
             )
+            if self.n_static > 0:
+                wp.launch(
+                    abd_commit_static,
+                    self.n_static,
+                    inputs=[
+                        from_torch(self.surf_ref, dtype=wp.vec3),
+                        from_torch(self.surf_cur, dtype=wp.vec3),
+                        dat._disp_wp,
+                        col._static_vert_comp_wp,
+                        self.static_alpha_wp,
+                        self.static_budget_hit_wp,
+                        self.n_abd_end,
+                        refresh_r,
+                        from_torch(self.surf_out, dtype=wp.vec3),
+                        self.refresh_wp,
+                    ],
+                )
         else:
             self.surf_out.copy_(self.surf_prop)
             self.abd_out.copy_(self.abd_prop)

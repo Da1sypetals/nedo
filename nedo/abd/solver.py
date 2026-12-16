@@ -27,6 +27,7 @@ from ..warp_utils import KernelLauncher, from_torch, warp_stream
 from .kernels import (
     abd_apply_cloth_and_reduce_alpha,
     abd_commit_proxy,
+    abd_commit_static,
     abd_eval_surface,
     abd_eval_surface_and_refresh,
     abd_finish_step,
@@ -56,6 +57,7 @@ class ABDState:
     abd_history: History | None = None
     cloth: State | None = None
     surface: torch.Tensor | None = None          # (N_all, 3) current unified surface positions
+    static_positions: torch.Tensor | None = None # (N_s, 3) current collision-free kinematic collider positions
     frame: int = 0
 
 
@@ -214,9 +216,32 @@ class UnifiedSurfaceCollision:
         self.dat = DAT(self.model, query_radius=solver_config.query_radius, gamma=solver_config.dat_gamma)
         self.launcher = self.dat.launcher
 
-        # Scratch buffers for affine-preserving DAT.
+        # Scratch buffers for affine-preserving DAT (including per-component rigid kinematic colliders).
+        if self.n_static > 0 and self.f_static > 0:
+            from trimesh.geometry import faces_to_edges
+            from trimesh.graph import connected_component_labels
+
+            labels = connected_component_labels(
+                faces_to_edges(static_faces.cpu().numpy()),
+                node_count=self.n_static,
+            )
+            _, inverse = torch.unique(
+                torch.as_tensor(labels, dtype=torch.int32),
+                return_inverse=True,
+            )
+            self.static_vert_comp = inverse.to(dtype=torch.int32, device=device).contiguous()
+            self.num_static_comps = max(1, int(self.static_vert_comp.max().item()) + 1)
+        elif self.n_static > 0:
+            self.static_vert_comp = torch.zeros(self.n_static, dtype=torch.int32, device=device)
+            self.num_static_comps = 1
+        else:
+            self.static_vert_comp = torch.empty(0, dtype=torch.int32, device=device)
+            self.num_static_comps = 1
+
         self._body_alpha = torch.ones(self.num_bodies, dtype=torch.float32, device=device)
         self._body_budget_hit = torch.zeros(self.num_bodies, dtype=torch.int32, device=device)
+        self._static_alpha = torch.ones(self.num_static_comps, dtype=torch.float32, device=device)
+        self._static_budget_hit = torch.zeros(self.num_static_comps, dtype=torch.int32, device=device)
         self._refresh = torch.zeros(1, dtype=torch.int32, device=device)
         self._surface_out = torch.empty((self.n_total, 3), dtype=torch.float32, device=device)
         self._abd_proxy_out = torch.empty((self.num_bodies, 4, 3), dtype=torch.float32, device=device)
@@ -224,8 +249,11 @@ class UnifiedSurfaceCollision:
         # Static Warp views
         self._vert_body_wp = from_torch(abd_model.vert_body)
         self._vert_weights_wp = from_torch(abd_model.vert_weights, dtype=wp.vec4)
+        self._static_vert_comp_wp = from_torch(self.static_vert_comp)
         self._body_alpha_wp = from_torch(self._body_alpha)
         self._body_budget_hit_wp = from_torch(self._body_budget_hit)
+        self._static_alpha_wp = from_torch(self._static_alpha)
+        self._static_budget_hit_wp = from_torch(self._static_budget_hit)
         self._refresh_wp = from_torch(self._refresh)
         self._surface_out_wp = from_torch(self._surface_out, dtype=wp.vec3)
         self._abd_proxy_out_wp = from_torch(self._abd_proxy_out, dtype=wp.vec3)
@@ -298,6 +326,8 @@ class UnifiedSurfaceCollision:
 
         self._body_alpha.fill_(1.0)
         self._body_budget_hit.zero_()
+        self._static_alpha.fill_(1.0)
+        self._static_budget_hit.zero_()
         self._refresh.zero_()
 
         origin_arg = (current_surface, wp.vec3)
@@ -360,6 +390,7 @@ class UnifiedSurfaceCollision:
                     dat._disp_wp,
                     dat._fractions_wp,
                     self._vert_body_wp,
+                    self._static_vert_comp_wp,
                     self.n_cloth,
                     self.n_abd_end,
                     dat.radius,
@@ -367,6 +398,8 @@ class UnifiedSurfaceCollision:
                     self._surface_out_wp,
                     self._body_alpha_wp,
                     self._body_budget_hit_wp,
+                    self._static_alpha_wp,
+                    self._static_budget_hit_wp,
                     self._refresh_wp,
                 ],
             )
@@ -395,6 +428,23 @@ class UnifiedSurfaceCollision:
                     self._refresh_wp,
                 ],
             )
+            if self.n_static > 0:
+                self.launcher.launch(
+                    abd_commit_static,
+                    self.n_static,
+                    inputs=[
+                        (self.snapshot.reference, wp.vec3),
+                        origin_arg,
+                        dat._disp_wp,
+                        self._static_vert_comp_wp,
+                        self._static_alpha_wp,
+                        self._static_budget_hit_wp,
+                        self.n_abd_end,
+                        refresh_r,
+                        self._surface_out_wp,
+                        self._refresh_wp,
+                    ],
+                )
 
         needs_refresh = bool(self._refresh[0].item())
         new_surface = self._surface_out.clone()
@@ -471,6 +521,7 @@ class ABDSolver:
         self._abd_nm_wp = from_torch(abd_model.node_mass)
         self._abd_vol_wp = from_torch(abd_model.volume)
         self._abd_kappa_wp = from_torch(abd_model.ortho_stiffness)
+        self._group_friction_wp = from_torch(abd_model.group_friction)
         self._abd_pinned_u8 = abd_model.pinned.to(torch.uint8).contiguous()
         self._abd_pinned_wp = from_torch(self._abd_pinned_u8)
         self._vert_body_wp = from_torch(abd_model.vert_body)
@@ -515,12 +566,14 @@ class ABDSolver:
             cloth_state = State(c_pos, c_vel)
 
         surface = torch.empty((self.collision.n_total, 3), dtype=torch.float32, device=self.device)
-        self._pack_surface(cloth_state.positions if cloth_state is not None else None, abd_pos, self.static_vertices, surface)
+        static_pos = self.static_vertices.clone()
+        self._pack_surface(cloth_state.positions if cloth_state is not None else None, abd_pos, static_pos, surface)
         return ABDState(
             abd_positions=abd_pos,
             abd_velocity=abd_vel,
             cloth=cloth_state,
             surface=surface,
+            static_positions=static_pos,
         )
 
     def _pack_surface(self, cloth_pos, abd_proxy, static_pos, out: torch.Tensor):
@@ -557,7 +610,7 @@ class ABDSolver:
             p.cloth_contact_radius, p.cloth_contact_stiffness, f_cc,
             p.body_contact_radius, p.body_contact_stiffness, f_cs,
             a.abd_cloth_contact_radius, a.abd_cloth_contact_stiffness, a.abd_cloth_friction,
-            a.abd_contact_radius, a.abd_contact_stiffness, a.abd_friction,
+            a.abd_contact_radius, a.abd_contact_stiffness,
         )
 
     def _clamp_log_scale(self, log_scale: torch.Tensor) -> torch.Tensor:
@@ -634,6 +687,7 @@ class ABDSolver:
                             self.collision.n_abd_end,
                             self.collision.static_group,
                             *cparams,
+                            self._group_friction_wp,
                             float(epsilon),
                             self._empty_counts_wp,
                             stride,
@@ -658,6 +712,7 @@ class ABDSolver:
                             self.collision.n_abd_end,
                             self.collision.static_group,
                             *cparams,
+                            self._group_friction_wp,
                             float(epsilon),
                             float(self.config.edge_eps),
                             self._empty_counts_wp,
@@ -745,6 +800,7 @@ class ABDSolver:
                         pairs.edge_b,
                         self.collision.static_group,
                         *self._contact_params(),
+                        self._group_friction_wp,
                         float(p.friction_eps * p.dt),
                         float(self.config.edge_eps),
                         stride,
@@ -784,13 +840,14 @@ class ABDSolver:
         dt = self.physics.dt
         mode = _INIT_MODES[self.config.initialization]
         gravity_step = self.physics.gravity * (dt * dt)
-        static_pos = self.static_vertices if static_next is None else static_next
+        static_target = self.static_vertices if static_next is None else static_next
+        static_prev = self.static_vertices if state.static_positions is None else state.static_positions
 
         # 1. Start-of-step surface snapshot & inertial prediction
         self._pack_surface(
             state.cloth.positions if state.cloth is not None else None,
             state.abd_positions,
-            static_pos,
+            static_prev,
             self._start_surface,
         )
         if state.abd_previous_velocity is None:
@@ -846,7 +903,7 @@ class ABDSolver:
         if not self.config.reuse_contacts or self.collision.snapshot is None:
             self.collision.detect(self._start_surface)
 
-        self._pack_surface(self._cloth_target, self._abd_target, static_pos, self._proposal_surface)
+        self._pack_surface(self._cloth_target, self._abd_target, static_target, self._proposal_surface)
         if self.config.dat:
             surf_cur = self._start_surface.clone()
             proxy_cur = state.abd_positions.clone()
@@ -882,12 +939,12 @@ class ABDSolver:
                     if loaded:
                         surf_cur = graph.store(state)
                     graph = ABDIterationGraph(
-                        self, state, surf_cur, self._start_surface, pin_targets, static_pos,
+                        self, state, surf_cur, self._start_surface, pin_targets, static_target,
                     )
                     self.iteration_graph = graph
                     loaded = False
                 if not loaded:
-                    graph.load(state, surf_cur, self._start_surface, pin_targets, static_pos, iteration)
+                    graph.load(state, surf_cur, self._start_surface, pin_targets, static_target, iteration)
                     loaded = True
                 else:
                     graph.load_snapshot(self.collision.snapshot)
@@ -928,7 +985,7 @@ class ABDSolver:
                 )
                 abd_prop = abd_cur + abd_upd
 
-                self._pack_surface(cloth_prop, abd_prop, static_pos, self._proposal_surface)
+                self._pack_surface(cloth_prop, abd_prop, static_target, self._proposal_surface)
                 if self.config.dat:
                     surf_next, abd_next, _ = self.collision.project_affine(
                         surf_cur, self._proposal_surface, abd_cur, abd_prop,
@@ -958,6 +1015,9 @@ class ABDSolver:
         terms, abd_metrics = {}, {}
         if compute_energy:
             terms, abd_metrics = self.evaluate_energy_and_metrics(state, surf_cur, self._start_surface)
+            if self.collision.n_static > 0 and static_next is not None:
+                kin_err = (surf_cur[self.collision.n_abd_end:] - static_target).norm(dim=-1).max()
+                abd_metrics["kinematic_err_mm"] = float(kin_err.item() * 1000.0)
 
         # 5. Finish step: update velocities & positions
         with wp.ScopedStream(warp_stream(self.device), sync_enter=False, sync_exit=False):
@@ -984,5 +1044,7 @@ class ABDSolver:
             c_state.frame += 1
 
         state.surface = surf_cur
+        if self.collision.n_static > 0:
+            state.static_positions = surf_cur[self.collision.n_abd_end:].detach().clone()
         state.frame += 1
         return terms, abd_metrics

@@ -64,7 +64,7 @@ def compute_mesh_inertia(vertices: np.ndarray, faces: np.ndarray):
     return volume, com, sigma, centered
 
 
-def build_inertia_proxy(vertices: np.ndarray, faces: np.ndarray):
+def build_inertia_proxy(vertices: np.ndarray, faces: np.ndarray, *, eigen_floor: float | None = None):
     """Build inertia-aligned 4-node proxy tetrahedron and exact affine barycentric weights.
 
     Guarantees:
@@ -81,6 +81,8 @@ def build_inertia_proxy(vertices: np.ndarray, faces: np.ndarray):
     eigvals, eigvecs = np.linalg.eigh(sigma)
     if np.any(eigvals <= 1e-15):
         raise ValueError(f"Degenerate inertia covariance eigenvalues: {eigvals}")
+    if eigen_floor is not None:
+        eigvals = np.maximum(eigvals, float(eigen_floor) * float(eigvals.max()))
     if np.linalg.det(eigvecs) < 0.0:
         eigvecs[:, 0] *= -1.0
 
@@ -216,6 +218,51 @@ def make_regular_dodecahedron(radius: float = 0.14, subdivisions: int = 1):
     if subdivisions > 0:
         v_arr, f_arr = _subdivide_loop_midpoint(v_arr, f_arr, subdivisions)
     return v_arr, f_arr
+
+
+def make_regular_icosahedron(radius: float = 0.14, subdivisions: int = 1, project_to_sphere: bool = False):
+    """Create a watertight icosahedral mesh with circumradius `radius`.
+
+    With `project_to_sphere=True`, each midpoint subdivision step projects all
+    vertices back onto the circumsphere, producing a rounder geodesic polyhedron
+    with 20 * 4**subdivisions triangles.
+    """
+    phi = (1.0 + math.sqrt(5.0)) / 2.0
+    raw_verts = np.array(
+        [
+            (-1.0, phi, 0.0),
+            (1.0, phi, 0.0),
+            (-1.0, -phi, 0.0),
+            (1.0, -phi, 0.0),
+            (0.0, -1.0, phi),
+            (0.0, 1.0, phi),
+            (0.0, -1.0, -phi),
+            (0.0, 1.0, -phi),
+            (phi, 0.0, -1.0),
+            (phi, 0.0, 1.0),
+            (-phi, 0.0, -1.0),
+            (-phi, 0.0, 1.0),
+        ],
+        dtype=np.float64,
+    )
+    verts = raw_verts * (float(radius) / np.linalg.norm(raw_verts[0]))
+    faces = np.array(
+        [
+            (0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11),
+            (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8),
+            (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9),
+            (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1),
+        ],
+        dtype=np.int64,
+    )
+    faces = _ensure_outward_winding(verts, faces)
+    if project_to_sphere:
+        for _ in range(int(subdivisions)):
+            verts, faces = _subdivide_loop_midpoint(verts, faces, 1)
+            verts = verts * (float(radius) / np.linalg.norm(verts, axis=1, keepdims=True))
+    elif subdivisions > 0:
+        verts, faces = _subdivide_loop_midpoint(verts, faces, int(subdivisions))
+    return verts, faces
 
 
 def make_stellated_dodecahedron(
@@ -362,3 +409,214 @@ def make_table_with_hole(
 
     f_arr = _ensure_outward_winding(verts, np.asarray(faces, dtype=np.int64))
     return verts, f_arr
+
+
+def make_torus(
+    major_radius: float = 0.05,
+    minor_radius: float = 0.00275,
+    n_major: int = 24,
+    n_minor: int = 8,
+):
+    """Create a watertight torus centered at the origin with its symmetry axis along +Y."""
+    n_major = max(3, int(n_major))
+    n_minor = max(3, int(n_minor))
+    u = np.linspace(0.0, 2.0 * math.pi, n_major, endpoint=False)
+    v = np.linspace(0.0, 2.0 * math.pi, n_minor, endpoint=False)
+    cu, su = np.cos(u)[:, None], np.sin(u)[:, None]
+    cv, sv = np.cos(v)[None, :], np.sin(v)[None, :]
+    radial = major_radius + minor_radius * cv
+    verts = np.stack(
+        (
+            radial * cu,
+            np.broadcast_to(minor_radius * sv, (n_major, n_minor)),
+            radial * su,
+        ),
+        axis=-1,
+    ).reshape(-1, 3)
+
+    faces = []
+    for i in range(n_major):
+        i_next = (i + 1) % n_major
+        for j in range(n_minor):
+            j_next = (j + 1) % n_minor
+            v00 = i * n_minor + j
+            v01 = i * n_minor + j_next
+            v10 = i_next * n_minor + j
+            v11 = i_next * n_minor + j_next
+            faces.append((v00, v10, v11))
+            faces.append((v00, v11, v01))
+    f_arr = _ensure_outward_winding(verts, np.asarray(faces, dtype=np.int64))
+    return verts, f_arr
+
+
+def make_chain_link(
+    ring_radius: float = 0.04,
+    wire_radius: float = 0.0035,
+    n_major: int = 56,
+    n_minor: int = 8,
+    straight_length_ratio: float = 4.0,
+):
+    """Create a watertight elongated chain link centered at the origin.
+
+    The link centerline lies in the local XZ plane with its long axis along +Z:
+    width 2*ring_radius, straight sides of length `straight_length_ratio * ring_radius`,
+    two radius-r semicircular caps, and total length (straight_length_ratio + 2) * r.
+    The tube has radius `wire_radius`.
+    """
+    r = float(ring_radius)
+    t = float(wire_radius)
+    if r <= 0.0 or t <= 0.0:
+        raise ValueError("ring_radius and wire_radius must be positive")
+    straight_ratio = float(straight_length_ratio)
+    if straight_ratio <= 0.0:
+        raise ValueError("straight_length_ratio must be positive")
+    n_major = max(16, int(n_major))
+    n_minor = max(4, int(n_minor))
+
+    straight = straight_ratio * r
+    half_straight = 0.5 * straight
+    cap_arc = math.pi * r
+    perimeter = 2.0 * straight + 2.0 * cap_arc
+    zaxis = np.array([0.0, 0.0, 1.0])
+    xaxis = np.array([1.0, 0.0, 0.0])
+    centerline = []
+    for k in range(n_major):
+        s = (k / n_major) * perimeter
+        if s < straight:
+            # right straight side, from -half_straight to +half_straight along Z at x=+r
+            centerline.append((s - half_straight) * zaxis + r * xaxis)
+        elif s < straight + cap_arc:
+            # top semicircle centered at z=+half_straight
+            th = (s - straight) / r
+            centerline.append(half_straight * zaxis + r * (math.cos(th) * xaxis + math.sin(th) * zaxis))
+        elif s < 2.0 * straight + cap_arc:
+            # left straight side, from +half_straight to -half_straight along Z at x=-r
+            tt = (s - straight - cap_arc) / straight
+            centerline.append((half_straight - tt * straight) * zaxis - r * xaxis)
+        else:
+            # bottom semicircle centered at z=-half_straight
+            th = math.pi + (s - 2.0 * straight - cap_arc) / r
+            centerline.append(-half_straight * zaxis + r * (math.cos(th) * xaxis + math.sin(th) * zaxis))
+    centerline = np.asarray(centerline, dtype=np.float64)
+
+    verts = []
+    yaxis = np.array([0.0, 1.0, 0.0])
+    for i in range(n_major):
+        tangent = centerline[(i + 1) % n_major] - centerline[(i - 1) % n_major]
+        tangent = tangent / np.linalg.norm(tangent)
+        in_plane = np.cross(tangent, yaxis)
+        in_plane = in_plane / np.linalg.norm(in_plane)
+        for j in range(n_minor):
+            phi = 2.0 * math.pi * j / n_minor
+            verts.append(centerline[i] + t * (math.cos(phi) * in_plane + math.sin(phi) * yaxis))
+    verts = np.asarray(verts, dtype=np.float64)
+
+    faces = []
+    for i in range(n_major):
+        i2 = (i + 1) % n_major
+        for j in range(n_minor):
+            j2 = (j + 1) % n_minor
+            a = i * n_minor + j
+            b = i2 * n_minor + j
+            c = i2 * n_minor + j2
+            d = i * n_minor + j2
+            faces.append((a, b, c))
+            faces.append((a, c, d))
+    f_arr = _ensure_outward_winding(verts, np.asarray(faces, dtype=np.int64))
+    return verts, f_arr
+
+
+_CHAIN_NET_LATTICES = {
+    4.0: {
+        "spacing_x_ratio": 3.2,
+        "spacing_z_ratio": 2.55,
+        "clearance_ratio": 0.3492,
+        "tilt_a_degrees": 56.2,
+        "azimuth_a_degrees": 18.8,
+        "long_axis_a_degrees": 210.5,
+        "tilt_b_degrees": 39.2,
+        "azimuth_b_degrees": 134.3,
+        "long_axis_b_degrees": 172.8,
+    },
+    2.5: {
+        "spacing_x_ratio": 2.352,
+        "spacing_z_ratio": 1.87425,
+        "clearance_ratio": 0.5692,
+        "tilt_a_degrees": 56.2,
+        "azimuth_a_degrees": 18.8,
+        "long_axis_a_degrees": 210.5,
+        "tilt_b_degrees": 39.2,
+        "azimuth_b_degrees": 134.3,
+        "long_axis_b_degrees": 172.8,
+    },
+}
+
+
+def make_chain_net_lattice(
+    ring_radius: float,
+    wire_fill_ratio: float = 0.5,
+    straight_length_ratio: float = 4.0,
+):
+    """Compute a European 4-in-1 lattice for elongated chain links.
+
+    Neighboring rows alternate between two full 3D link frames (plane normal and
+    in-plane long axis) and are offset by half a column. Every interior link passes
+    through two links in each adjacent row. Spacing/orientation/clearance ratios are
+    normalized by the semicircle radius r. The wire radius is derived from the
+    minimum centerline clearance, leaving a positive surface gap between links.
+    """
+    if not 0.0 < wire_fill_ratio < 1.0:
+        raise ValueError(f"wire_fill_ratio must be in (0, 1), got {wire_fill_ratio}")
+    ratio_key = float(straight_length_ratio)
+    lattice_params = _CHAIN_NET_LATTICES.get(ratio_key)
+    if lattice_params is None:
+        raise ValueError(f"unsupported straight_length_ratio: {straight_length_ratio}")
+    clearance = lattice_params["clearance_ratio"] * ring_radius
+    wire_radius = 0.5 * clearance * wire_fill_ratio
+
+    def _frame(tilt_deg: float, azimuth_deg: float, long_axis_deg: float):
+        tilt = math.radians(tilt_deg)
+        azimuth = math.radians(azimuth_deg)
+        normal = np.array(
+            (
+                math.sin(tilt) * math.cos(azimuth),
+                math.cos(tilt),
+                math.sin(tilt) * math.sin(azimuth),
+            ),
+            dtype=np.float64,
+        )
+        normal /= np.linalg.norm(normal)
+        u = np.array([1.0, 0.0, 0.0]) if abs(normal[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        u = u - normal * (u @ normal)
+        u /= np.linalg.norm(u)
+        v = np.cross(normal, u)
+        phi = math.radians(long_axis_deg)
+        long_axis = math.cos(phi) * u + math.sin(phi) * v
+        width_axis = np.cross(normal, long_axis)
+        width_axis /= np.linalg.norm(width_axis)
+        return normal, long_axis, width_axis
+
+    normal_a, long_a, width_a = _frame(
+        lattice_params["tilt_a_degrees"],
+        lattice_params["azimuth_a_degrees"],
+        lattice_params["long_axis_a_degrees"],
+    )
+    normal_b, long_b, width_b = _frame(
+        lattice_params["tilt_b_degrees"],
+        lattice_params["azimuth_b_degrees"],
+        lattice_params["long_axis_b_degrees"],
+    )
+    return {
+        "spacing_x": lattice_params["spacing_x_ratio"] * ring_radius,
+        "spacing_z": lattice_params["spacing_z_ratio"] * ring_radius,
+        "wire_radius": wire_radius,
+        "minor_radius": wire_radius,
+        "centerline_clearance": clearance,
+        "surface_gap": clearance - 2.0 * wire_radius,
+        "normal_a": normal_a,
+        "long_axis_a": long_a,
+        "width_axis_a": width_a,
+        "normal_b": normal_b,
+        "long_axis_b": long_b,
+        "width_axis_b": width_b,
+    }

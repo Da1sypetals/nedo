@@ -177,10 +177,11 @@ def _select_contact_params(
     g0: int,
     g1: int,
     static_group: int,
+    group_friction: wp.array[float],
     r_cc: float, k_cc: float, f_cc: float,
     r_cs: float, k_cs: float, f_cs: float,
     r_ca: float, k_ca: float, f_ca: float,
-    r_aa: float, k_aa: float, f_aa: float,
+    r_aa: float, k_aa: float,
 ):
     if g0 < 0 and g1 < 0:
         return r_cc, k_cc, f_cc
@@ -189,7 +190,8 @@ def _select_contact_params(
         if other == static_group:
             return r_cs, k_cs, f_cs
         return r_ca, k_ca, f_ca
-    return r_aa, k_aa, f_aa
+    friction = wp.max(group_friction[g0], group_friction[g1])
+    return r_aa, k_aa, friction
 
 
 @wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
@@ -208,7 +210,8 @@ def unified_vt_gradient(
     r_cc: float, k_cc: float, f_cc: float,
     r_cs: float, k_cs: float, f_cs: float,
     r_ca: float, k_ca: float, f_ca: float,
-    r_aa: float, k_aa: float, f_aa: float,
+    r_aa: float, k_aa: float,
+    group_friction: wp.array[float],
     epsilon: float,
     pair_counts: wp.array[wp.int32],
     stride: int,
@@ -222,8 +225,8 @@ def unified_vt_gradient(
         v = int(vertex_ids[pair])
         face = int(face_ids[pair])
         radius, stiffness, friction = _select_contact_params(
-            int(vert_group[v]), int(face_group[face]), static_group,
-            r_cc, k_cc, f_cc, r_cs, k_cs, f_cs, r_ca, k_ca, f_ca, r_aa, k_aa, f_aa,
+            int(vert_group[v]), int(face_group[face]), static_group, group_friction,
+            r_cc, k_cc, f_cc, r_cs, k_cs, f_cs, r_ca, k_ca, f_ca, r_aa, k_aa,
         )
         if stiffness == 0.0:
             continue
@@ -269,7 +272,8 @@ def unified_ee_gradient(
     r_cc: float, k_cc: float, f_cc: float,
     r_cs: float, k_cs: float, f_cs: float,
     r_ca: float, k_ca: float, f_ca: float,
-    r_aa: float, k_aa: float, f_aa: float,
+    r_aa: float, k_aa: float,
+    group_friction: wp.array[float],
     epsilon: float,
     edge_epsilon: float,
     pair_counts: wp.array[wp.int32],
@@ -284,8 +288,8 @@ def unified_ee_gradient(
         first = int(first_edges[pair])
         second = int(second_edges[pair])
         radius, stiffness, friction = _select_contact_params(
-            int(edge_group[first]), int(edge_group[second]), static_group,
-            r_cc, k_cc, f_cc, r_cs, k_cs, f_cs, r_ca, k_ca, f_ca, r_aa, k_aa, f_aa,
+            int(edge_group[first]), int(edge_group[second]), static_group, group_friction,
+            r_cc, k_cc, f_cc, r_cs, k_cs, f_cs, r_ca, k_ca, f_ca, r_aa, k_aa,
         )
         if stiffness == 0.0:
             continue
@@ -338,7 +342,8 @@ def unified_contact_energy(
     r_cc: float, k_cc: float, f_cc: float,
     r_cs: float, k_cs: float, f_cs: float,
     r_ca: float, k_ca: float, f_ca: float,
-    r_aa: float, k_aa: float, f_aa: float,
+    r_aa: float, k_aa: float,
+    group_friction: wp.array[float],
     epsilon: float,
     edge_epsilon: float,
     stride: int,
@@ -352,8 +357,8 @@ def unified_contact_energy(
             v = int(vertex_ids[pair])
             face = int(face_ids[pair])
             radius, stiffness, friction = _select_contact_params(
-                int(vert_group[v]), int(face_group[face]), static_group,
-                r_cc, k_cc, f_cc, r_cs, k_cs, f_cs, r_ca, k_ca, f_ca, r_aa, k_aa, f_aa,
+                int(vert_group[v]), int(face_group[face]), static_group, group_friction,
+                r_cc, k_cc, f_cc, r_cs, k_cs, f_cs, r_ca, k_ca, f_ca, r_aa, k_aa,
             )
             if stiffness == 0.0:
                 continue
@@ -367,8 +372,8 @@ def unified_contact_energy(
             first = int(first_edges[row])
             second = int(second_edges[row])
             radius, stiffness, friction = _select_contact_params(
-                int(edge_group[first]), int(edge_group[second]), static_group,
-                r_cc, k_cc, f_cc, r_cs, k_cs, f_cs, r_ca, k_ca, f_ca, r_aa, k_aa, f_aa,
+                int(edge_group[first]), int(edge_group[second]), static_group, group_friction,
+                r_cc, k_cc, f_cc, r_cs, k_cs, f_cs, r_ca, k_ca, f_ca, r_aa, k_aa,
             )
             if stiffness == 0.0:
                 continue
@@ -413,15 +418,18 @@ def abd_apply_cloth_and_reduce_alpha(
     current: wp.array[wp.vec3],
     displacement: wp.array[wp.vec3],
     fractions: wp.array[float],
-    vert_body: wp.array[wp.int32],    # (N_a,)
+    vert_body: wp.array[wp.int32],         # (N_a,)
+    static_vert_comp: wp.array[wp.int32],  # (N_s,)
     n_cloth: int,
     n_abd_end: int,
     radius: float,
     refresh_radius: float,
-    positions: wp.array[wp.vec3],     # output unified positions
-    body_alpha: wp.array[float],      # (B,) initialized to 1.0
-    body_budget_hit: wp.array[wp.int32],  # (B,) initialized to 0
-    refresh: wp.array[wp.int32],      # (1,) initialized to 0
+    positions: wp.array[wp.vec3],          # output unified positions
+    body_alpha: wp.array[float],           # (B,) initialized to 1.0
+    body_budget_hit: wp.array[wp.int32],   # (B,) initialized to 0
+    static_alpha: wp.array[float],         # (S,) initialized to 1.0
+    static_budget_hit: wp.array[wp.int32], # (S,) initialized to 0
+    refresh: wp.array[wp.int32],           # (1,) initialized to 0
 ):
     i = wp.tid()
     point = current[i]
@@ -442,8 +450,36 @@ def abd_apply_cloth_and_reduce_alpha(
         if budget < 1.0:
             wp.atomic_max(body_budget_hit, b, 1)
     else:
-        # Static collider vertex: apply exact prescribed displacement (0 for static).
-        positions[i] = point + displacement[i] * fractions[i]
+        f = fractions[i]
+        direction = displacement[i] * f
+        budget = _sphere_budget(point, reference[i], direction, radius)
+        alpha_i = f * budget
+        s = int(static_vert_comp[i - n_abd_end])
+        wp.atomic_min(static_alpha, s, alpha_i)
+        if budget < 1.0:
+            wp.atomic_max(static_budget_hit, s, 1)
+
+
+@wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
+def abd_commit_static(
+    reference: wp.array[wp.vec3],
+    current: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
+    static_vert_comp: wp.array[wp.int32],
+    static_alpha: wp.array[float],
+    static_budget_hit: wp.array[wp.int32],
+    n_abd_end: int,
+    refresh_radius: float,
+    positions: wp.array[wp.vec3],
+    refresh: wp.array[wp.int32],
+):
+    i = wp.tid()
+    idx = n_abd_end + i
+    s = int(static_vert_comp[i])
+    pos = current[idx] + static_alpha[s] * displacement[idx]
+    positions[idx] = pos
+    if static_budget_hit[s] != 0 or wp.length(pos - reference[idx]) >= refresh_radius:
+        wp.atomic_max(refresh, 0, 1)
 
 
 @wp.kernel(module="unique", module_options={"enable_backward": False})

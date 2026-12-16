@@ -1,0 +1,103 @@
+base_config: ../../config.yaml
+material:
+  density: 0.30
+  tri_ke: 650.0
+  tri_ka: 1000.0
+  edge_ke: 0.0012
+  friction: 0.58
+  cloth_friction: 0.25
+physics:
+  dt: 0.002777777777777778
+  gravity: 9.81
+  body_contact_radius: 0.0011
+  body_contact_stiffness: 14000.0
+  cloth_contact_radius: 0.0010
+  cloth_contact_stiffness: 6000.0
+abd:
+  ortho_stiffness: 20000000.0
+  damping_rate: 0.02
+  abd_contact_radius: 0.0012
+  abd_contact_stiffness: 80000.0
+  abd_friction: 0.16
+  abd_cloth_contact_radius: 0.0012
+  abd_cloth_contact_stiffness: 18000.0
+  abd_cloth_friction: 0.52
+solver:
+  iterations: 30
+  cuda_graph: true
+  dat: true
+  query_radius: 0.009
+  filter_rings: 1
+  reuse_contacts: true
+  initialization: adaptive
+save_stride: 12
+check_stride: 180
+scene:
+  type: swinging_bjd_abd
+  doll_scale: 0.42
+  doll_base_y: 0.0
+  doll_density: 1050.0
+  part_density_multipliers:
+    head: 0.78
+    chest: 1.00
+    pelvis: 1.05
+    upper_arm_l: 1.05
+    forearm_l: 1.30
+    upper_arm_r: 1.05
+    forearm_r: 1.30
+    thigh_l: 1.15
+    shin_l: 1.45
+    thigh_r: 1.15
+    shin_r: 1.45
+  socket_gap: 0.0045
+  cloth_layers: 2
+  cloth_ring_span: 0.190
+  cloth_ring_segments: 84
+  cloth_ring_width_verts: 7
+  cloth_inner_radius: 0.0195
+  cloth_layer_gap: 0.0048
+  cloth_layer_widths: [0.034, 0.023]
+  hook_u_radius: 0.044
+  hook_arm_height: 0.095
+  hook_tube_radius: 0.011
+  hook_motion:
+    ramp_seconds: 0.60
+    amp_x: 0.40
+    amp_z: 0.32
+    amp_x2: 0.11
+    amp_z2: 0.09
+    freq_x: 0.56
+    freq_z: 0.41
+    freq_x2: 0.95
+    freq_z2: 0.78
+    yaw_degrees: 65.0
+    freq_yaw: 0.22
+    yaw_degrees2: 24.0
+    freq_yaw2: 0.47
+    diff_z: 0.040
+    freq_diff: 0.68
+  duration: 30.0
+render:
+  center: [0.0, 0.315, 0.0]
+  parallel_scale: 0.42
+  direction: [0.38, 0.18, 1.05]
+  background: "#f7f8fa"
+  body_color: "#2ea043"
+  colors:
+    - "#1b4f9c"
+    - "#62c4ff"
+    - "#1b4f9c"
+    - "#62c4ff"
+    - "#f2d8c5"
+    - "#dca88a"
+    - "#f2d8c5"
+    - "#dca88a"
+    - "#f2d8c5"
+    - "#dca88a"
+    - "#f2d8c5"
+    - "#dca88a"
+    - "#f2d8c5"
+    - "#dca88a"
+    - "#f2d8c5"
+  resolution: [1080, 1080]
+  fps: 30
